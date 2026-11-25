@@ -1,0 +1,361 @@
+{
+  "capabilities": [
+    {
+      "input_schema": {
+        "properties": {},
+        "type": "object"
+      },
+      "name": "get_status",
+      "output_schema": {
+        "properties": {
+          "cad_kind": {
+            "const": "jmp",
+            "type": "string"
+          },
+          "columns": {
+            "items": {
+              "properties": {
+                "data_type": {
+                  "description": "Numeric, Character, Row State, Expression",
+                  "type": "string"
+                },
+                "modeling_type": {
+                  "description": "Continuous, Ordinal, Nominal, …",
+                  "type": "string"
+                },
+                "n_missing": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "document": {
+            "description": "file of the current data table, e.g. Runs.jmp",
+            "type": "string"
+          },
+          "jmp_version": {
+            "type": "string"
+          },
+          "n_cols": {
+            "type": "integer"
+          },
+          "n_rows": {
+            "type": "integer"
+          },
+          "plugin_version": {
+            "type": "string"
+          },
+          "selected_columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "table": {
+            "description": "name of the current data table",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requires_lease": false
+    },
+    {
+      "input_schema": {
+        "properties": {
+          "columns": {
+            "description": "only these columns",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "table": {
+            "description": "data table name; defaults to the current table",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "extract",
+      "output_schema": {
+        "properties": {
+          "columns": {
+            "items": {
+              "properties": {
+                "data_type": {
+                  "description": "Numeric, Character, Row State, Expression",
+                  "type": "string"
+                },
+                "modeling_type": {
+                  "description": "Continuous, Ordinal, Nominal, …",
+                  "type": "string"
+                },
+                "n_missing": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "n_cols": {
+            "type": "integer"
+          },
+          "n_rows": {
+            "type": "integer"
+          },
+          "selected_columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "table": {
+            "description": "name of the current data table",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requires_lease": false
+    },
+    {
+      "input_schema": {
+        "properties": {
+          "ops": {
+            "items": {
+              "properties": {
+                "direction": {
+                  "enum": [
+                    "backward",
+                    "forward",
+                    "nearest"
+                  ],
+                  "type": "string"
+                },
+                "op": {
+                  "enum": [
+                    "to_numeric",
+                    "create_order",
+                    "fill_missing",
+                    "run_jsl"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "op"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "plan_id": {
+            "type": "string"
+          },
+          "schema": {
+            "const": "jmp_ops_v1",
+            "type": "string"
+          },
+          "table": {
+            "description": "defaults to the current table",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "ops"
+        ],
+        "type": "object"
+      },
+      "name": "apply_plan",
+      "output_schema": {
+        "properties": {
+          "applied": {
+            "description": "ops applied",
+            "type": "integer"
+          },
+          "columns": {
+            "items": {
+              "properties": {
+                "data_type": {
+                  "description": "Numeric, Character, Row State, Expression",
+                  "type": "string"
+                },
+                "modeling_type": {
+                  "description": "Continuous, Ordinal, Nominal, …",
+                  "type": "string"
+                },
+                "n_missing": {
+                  "type": "integer"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "n_cols": {
+            "type": "integer"
+          },
+          "n_rows": {
+            "type": "integer"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "selected_columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "table": {
+            "description": "name of the current data table",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requires_lease": true
+    },
+    {
+      "input_schema": {
+        "properties": {
+          "format": {
+            "default": "csv",
+            "enum": [
+              "csv",
+              "jmp"
+            ],
+            "type": "string"
+          },
+          "table": {
+            "description": "defaults to the current table",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "export",
+      "output_schema": {
+        "properties": {
+          "content_base64": {
+            "type": "string"
+          },
+          "format": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size_bytes": {
+            "type": "integer"
+          },
+          "table": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requires_lease": false
+    }
+  ],
+  "platform": "JMPDesktop",
+  "protocol_version": "agent_ws_v1",
+  "vocabulary": {
+    "default_order_col": "_OrigOrder_",
+    "example": {
+      "ops": [
+        {
+          "op": "create_order"
+        },
+        {
+          "column": "Temperature",
+          "direction": "backward",
+          "group_by": [
+            "Lot"
+          ],
+          "op": "fill_missing",
+          "order_by": "_OrigOrder_"
+        },
+        {
+          "allow_int": 0,
+          "change_threshold": 1,
+          "column": "Batch",
+          "op": "to_numeric",
+          "sample_rate": 1
+        }
+      ],
+      "schema": "jmp_ops_v1"
+    },
+    "fill_directions": [
+      "backward",
+      "forward",
+      "nearest"
+    ],
+    "op_params": {
+      "create_order": {
+        "order_col_name": "string, default _OrigOrder_: name of the new row-order column"
+      },
+      "fill_missing": {
+        "column": "string, required: the one column to fill",
+        "direction": "backward | forward | nearest, default backward",
+        "group_by": "string[], optional: fill only within rows sharing these column values",
+        "order_by": "string, optional: column that defines row order before filling, e.g. _OrigOrder_"
+      },
+      "run_jsl": {
+        "script": "string, required: JSL run against the current data table. Last resort: prefer a named op."
+      },
+      "to_numeric": {
+        "allow_int": "0 or 1, default 0: 1 keeps integer-valued results as integers",
+        "change_threshold": "number, default 1: fraction of sampled values that must parse before the column is converted",
+        "column": "string, required: the column to convert to numeric",
+        "sample_rate": "number, default 1: fraction of rows sampled to decide whether the column is numeric"
+      }
+    },
+    "ops": [
+      "to_numeric",
+      "create_order",
+      "fill_missing",
+      "run_jsl"
+    ],
+    "schema": "jmp_ops_v1",
+    "snapshot_example": {
+      "columns": [
+        {
+          "data_type": "Character",
+          "modeling_type": "Nominal",
+          "n_missing": 0,
+          "name": "Lot"
+        },
+        {
+          "data_type": "Numeric",
+          "modeling_type": "Continuous",
+          "n_missing": 18,
+          "name": "Temperature"
+        }
+      ],
+      "n_cols": 6,
+      "n_rows": 240,
+      "selected_columns": [
+        "Temperature"
+      ],
+      "table": "Runs"
+    }
+  }
+}

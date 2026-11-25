@@ -314,7 +314,7 @@
       },
       "fill_missing": {
         "column": "string, required: the one column to fill",
-        "direction": "backward | forward | nearest, default backward",
+        "direction": "backward | forward | nearest, default backward. backward: previous non-missing value (carry forward); forward: next non-missing value; nearest: the closer by row distance, a tie takes the previous. Values never cross group_by groups; a row with no donor stays missing.",
         "group_by": "string[], optional: fill only within rows sharing these column values",
         "order_by": "string, optional: column that defines row order before filling, e.g. _OrigOrder_"
       },

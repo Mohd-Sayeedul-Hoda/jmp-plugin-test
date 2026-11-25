@@ -69,7 +69,7 @@ Each item is an assumption to verify, not a fact:
 
 - Workforce: add the tool slug `jmp` and read `Capabilities("JMPDesktop")`. Then set
   `JMP_DESKTOP_TILE_ACTIVE=true` on stage.
-- Manifest: add the `fill_missing` direction definitions above to `op_params`.
+- Manifest: done, `fill_missing` directions are defined in `op_params` (server commit "JMP manifest: define fill_missing directions").
 - `run_checks` is forwarded by the hub for every family, so a JMP device can receive
   it. The add-in answers `not_supported`, which is correct. Gating it per platform
   is a hub change, not needed now.

@@ -19,13 +19,14 @@ prints and click Connect.
 Chat with an LLM (any OpenAI-compatible /v1 endpoint, e.g. a Modal vLLM server):
 
     # PowerShell (cmd.exe: set NAME=value)
-    $env:MODAL_PROXY_TOKEN_ID="wk-..."        # Modal proxy auth (Modal-Key / Modal-Secret headers)
+    $env:MODAL_PROXY_TOKEN_ID="wk-..."        # sent as Authorization: Bearer <id>.<secret>
     $env:MODAL_PROXY_TOKEN_SECRET="ws-..."
     python scripts/ws_repl.py
 
 The model URL defaults to DEFAULT_LLM_BASE_URL below; change it with LLM_BASE_URL or
---base-url. LLM_MODEL picks the model (default: the first one /v1/models lists).
-LLM_API_KEY is sent as a Bearer token for endpoints that use one instead.
+--base-url. LLM_MODEL picks the model (default DEFAULT_LLM_MODEL). LLM_API_KEY, if set,
+is sent as the Bearer token instead. MODAL_AUTH_HEADERS=1 sends Modal-Key / Modal-Secret
+headers instead, for Modal endpoints that use those.
 
 Then type in the JMP window's chat box and click Send: the model answers there and
 works on the table through get_status / extract / apply_plan. Plain text typed at
@@ -69,6 +70,7 @@ HELLO_TIMEOUT_S = 20.0
 COMMAND_TIMEOUT_S = 120.0
 MAX_MESSAGE_BYTES = 32 * 1024 * 1024
 DEFAULT_LLM_BASE_URL = "https://hodamohdsayeedul--ep-deepseek-v4-1-flash-server.us-west.modal.direct/v1"
+DEFAULT_LLM_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 
 HELP = """\
 Commands (sent to the JMP add-in):
@@ -314,8 +316,10 @@ class Agent:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        if self.modal:
+        elif self.modal and os.environ.get("MODAL_AUTH_HEADERS") == "1":
             headers["Modal-Key"], headers["Modal-Secret"] = self.modal
+        elif self.modal:
+            headers["Authorization"] = f"Bearer {self.modal[0]}.{self.modal[1]}"
         req = urllib.request.Request(
             self.base_url + path, headers=headers, method="POST" if body is not None else "GET",
             data=json.dumps(body).encode() if body is not None else None,
@@ -585,13 +589,33 @@ def run_line(gw: Gateway, line: str, token: str) -> bool:
     return True
 
 
+def check_llm(agent: Agent) -> int:
+    """One request with the JMP tools: shows whether auth works and whether the model calls tools."""
+    print("Asking the model to call get_status ...")
+    try:
+        msg = agent._chat([{"role": "system", "content": SYSTEM_PROMPT},
+                           {"role": "user", "content": "What columns does my table have?"}])
+    except Exception as exc:  # noqa: BLE001
+        print(f"FAILED: {exc}")
+        return 1
+    calls = msg.get("tool_calls") or []
+    if calls:
+        print(f"OK: the model called {[c.get('function', {}).get('name') for c in calls]}. Tool calling works.")
+        return 0
+    print("Auth works, but the model answered in text instead of calling a tool:")
+    print(f"  {str(msg.get('content'))[:400]}")
+    print("The server may need tool calling turned on (e.g. SGLang --tool-call-parser).")
+    return 2
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--host", default=DEFAULT_HOST, help="listen address (default 127.0.0.1)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--secret", default=DEFAULT_SECRET, help='shared secret (default "dev", what Local test sends)')
     ap.add_argument("--base-url", default=os.environ.get("LLM_BASE_URL") or DEFAULT_LLM_BASE_URL, help="OpenAI-compatible /v1 URL (or LLM_BASE_URL)")
-    ap.add_argument("--model", default=os.environ.get("LLM_MODEL", ""), help="model id (or LLM_MODEL; default: first from /models)")
+    ap.add_argument("--model", default=os.environ.get("LLM_MODEL") or DEFAULT_LLM_MODEL, help=f"model id (or LLM_MODEL; default {DEFAULT_LLM_MODEL})")
+    ap.add_argument("--check-llm", action="store_true", help="ask the model one tool-call question and exit")
     ap.add_argument("--no-llm", action="store_true", help="answer JMP chat by hand with `reply`")
     args = ap.parse_args()
 
@@ -607,6 +631,8 @@ def main() -> int:
         print(f"Connecting to the model at {args.base_url} (may take a minute if it is cold) ...")
         gw.agent = Agent(gw, args.base_url, api_key, args.model, modal)
         print(f"Model: {gw.agent.model}. JMP chat and plain text here go to it.")
+        if args.check_llm:
+            return check_llm(gw.agent)
     gw.start()
     url = f"ws://127.0.0.1:{args.port}{CONNECT_PATH}"
     token = make_token(url, args.secret)

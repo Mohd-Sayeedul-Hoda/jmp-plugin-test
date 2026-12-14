@@ -16,8 +16,23 @@ In JMP: open a data table, then Add-Ins > Tymeline > Open Tymeline Agent > Local
 script's default. For another port or secret, paste the TYM1 key this script
 prints and click Connect.
 
-Anything typed into the JMP window's chat box shows up here as an agent_request.
-Answer it with `reply <text>` (you play the agent).
+Chat with an LLM (any OpenAI-compatible /v1 endpoint, e.g. a Modal vLLM server):
+
+    # PowerShell (cmd.exe: set NAME=value)
+    $env:MODAL_PROXY_TOKEN_ID="wk-..."        # Modal proxy auth (Modal-Key / Modal-Secret headers)
+    $env:MODAL_PROXY_TOKEN_SECRET="ws-..."
+    python scripts/ws_repl.py
+
+The model URL defaults to DEFAULT_LLM_BASE_URL below; change it with LLM_BASE_URL or
+--base-url. LLM_MODEL picks the model (default: the first one /v1/models lists).
+LLM_API_KEY is sent as a Bearer token for endpoints that use one instead.
+
+Then type in the JMP window's chat box and click Send: the model answers there and
+works on the table through get_status / extract / apply_plan. Plain text typed at
+the jmp> prompt goes to the same model. Row values never go to the model.
+
+Without credentials (or with --no-llm), a chat message from JMP just shows up here
+and you answer it yourself with `reply <text>`.
 
 Type `help` at the prompt for the command list.
 """
@@ -28,9 +43,13 @@ import argparse
 import asyncio
 import base64
 import json
+import os
 import shlex
 import sys
 import threading
+import time
+import urllib.error
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Any
@@ -49,6 +68,7 @@ OPS_SCHEMA = "jmp_ops_v1"
 HELLO_TIMEOUT_S = 20.0
 COMMAND_TIMEOUT_S = 120.0
 MAX_MESSAGE_BYTES = 32 * 1024 * 1024
+DEFAULT_LLM_BASE_URL = "https://hodamohdsayeedul--ep-deepseek-v4-1-flash-server.us-west.modal.direct/v1"
 
 HELP = """\
 Commands (sent to the JMP add-in):
@@ -64,7 +84,11 @@ Commands (sent to the JMP add-in):
   export [FILE]                       export CSV; prints the first lines, or saves to FILE
   raw COMMAND [JSON]                  send any command with any payload (to test errors)
   ping                                app-level ping; the add-in should answer pong
-Chat (you are the agent for the JMP window's chat box):
+LLM (when Modal proxy tokens or LLM_API_KEY are set):
+  any other text, or ask TEXT         send it to the model; it drives JMP with tools
+  clear                               forget the conversation
+  The JMP window's chat box goes to the model too.
+Chat by hand (no LLM, or to override it):
   reply TEXT                          answer the latest agent_request (ok)
   fail TEXT                           answer it with an error
   progress TEXT                       send an agent_progress line
@@ -96,6 +120,7 @@ class Gateway:
         self.ws: ServerConnection | None = None
         self.hello: dict[str, Any] | None = None
         self.last_request_id = ""
+        self.agent: Agent | None = None
         self.connected = threading.Event()
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._started = threading.Event()
@@ -171,10 +196,18 @@ class Gateway:
             return
         if kind == "event" and event == "agent_request":
             self.last_request_id = str(payload.get("request_id") or "")
-            say(f"JMP chat says: {payload.get('prompt')!r}\n  (answer with `reply <text>`; request {self.last_request_id[:8]})")
+            prompt = str(payload.get("prompt") or "")
+            if self.agent is not None:
+                say(f"JMP chat says: {prompt!r}  -> asking the model")
+                rid = self.last_request_id
+                threading.Thread(target=self.agent.turn, args=(prompt, rid), daemon=True).start()
+            else:
+                say(f"JMP chat says: {prompt!r}\n  (answer with `reply <text>`; request {self.last_request_id[:8]})")
             return
         if kind == "event" and event == "agent_cancel":
             say(f"JMP pressed Stop (request {str(payload.get('request_id'))[:8]}).")
+            if self.agent is not None:
+                self.agent.cancel.set()
             return
         if kind == "pong":
             say("<< pong")
@@ -212,6 +245,190 @@ class Gateway:
 
     def send(self, frame: dict[str, Any]) -> None:
         asyncio.run_coroutine_threadsafe(self._send(frame), self.loop).result(10)
+
+
+# ── LLM agent ─────────────────────────────────────────────────────────────
+
+# Same rules as autocad-agent-backend internal/prompt/system_jmp.md.
+SYSTEM_PROMPT = """You are a data-preparation agent working on a live JMP data table through a plugin.
+You can read the table's column information and change the table by submitting one operations plan.
+You never change the table any other way.
+
+Tools:
+- get_status() -> the open table: name, row and column counts, columns, selected columns, JMP version.
+- extract(columns?) -> column metadata: name, data_type (Numeric or Character), modeling_type
+  (Continuous, Nominal or Ordinal) and n_missing. Row values are never sent to you.
+- apply_plan(ops) -> executes one jmp_ops_v1 plan. The plan is atomic: if one op fails, nothing changes.
+
+Ops (jmp_ops_v1):
+- create_order {order_col_name?}: adds a column numbering the rows 1..n in their current order (default "_OrigOrder_").
+- fill_missing {column, direction?, group_by?, order_by?}: fills empty cells in one column.
+  backward (default) copies the nearest earlier non-missing value; forward the nearest later one;
+  nearest the closer of the two. Rows are visited in order_by order, separately within each group_by
+  group (a list of column names). A cell with no donor stays empty.
+- to_numeric {column, sample_rate?, change_threshold?, allow_int?}: turns a Character column into Numeric
+  when at least change_threshold (default 1 = all) of sampled values are numbers. allow_int 1 keeps
+  whole-number columns Ordinal.
+
+Example ops: [{"op":"create_order"},{"op":"fill_missing","column":"Temperature","group_by":["Lot"],"order_by":"Seq"}]
+
+How to work:
+1. Call get_status first.
+2. Use only column names you have read; names are case-sensitive.
+3. If the request is ambiguous (which column, which direction, grouped or not), ask one short question.
+4. Build ONE plan and call apply_plan once.
+5. Report what changed from the op results (cells filled, still missing, columns added or converted), briefly.
+If no_table comes back, tell the person to open a data table in JMP. If they ask for something no op can do
+(charts, models, formulas), say so plainly."""
+
+TOOLS: list[dict[str, Any]] = [
+    {"type": "function", "function": {
+        "name": "get_status", "description": "Read the open JMP table: name, rows, columns with types and missing counts.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "extract", "description": "Column metadata for the current table. Omit columns for all.",
+        "parameters": {"type": "object", "properties": {
+            "columns": {"type": "array", "items": {"type": "string"}}}}}},
+    {"type": "function", "function": {
+        "name": "apply_plan", "description": "Run one atomic jmp_ops_v1 plan on the current table.",
+        "parameters": {"type": "object", "required": ["ops"], "properties": {
+            "ops": {"type": "array", "description": "jmp_ops_v1 ops: create_order, fill_missing, to_numeric.",
+                    "items": {"type": "object", "additionalProperties": True}}}}}},
+]
+
+MAX_TOOL_STEPS = 12
+LLM_TIMEOUT_S = 300.0
+
+
+class Agent:
+    """OpenAI-compatible chat loop. One turn at a time; history kept until `clear`."""
+
+    def __init__(self, gw: Gateway, base_url: str, api_key: str, model: str, modal: tuple[str, str] | None = None) -> None:
+        self.gw, self.base_url, self.api_key, self.modal = gw, base_url.rstrip("/"), api_key, modal
+        self.model = model or self._first_model()
+        self.history: list[dict[str, Any]] = []
+        self.cancel = threading.Event()
+        self._busy = threading.Lock()
+
+    def _http(self, path: str, body: dict[str, Any] | None, timeout: float) -> dict[str, Any]:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        if self.modal:
+            headers["Modal-Key"], headers["Modal-Secret"] = self.modal
+        req = urllib.request.Request(
+            self.base_url + path, headers=headers, method="POST" if body is not None else "GET",
+            data=json.dumps(body).encode() if body is not None else None,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            raise RuntimeError(f"LLM HTTP {exc.code}: {detail}") from exc
+
+    def _first_model(self) -> str:
+        try:
+            data = self._http("/models", None, 60).get("data") or []
+            if data and data[0].get("id"):
+                return str(data[0]["id"])
+        except Exception as exc:  # noqa: BLE001
+            raise SystemExit(f"Could not read {self.base_url}/models ({exc}). Set LLM_MODEL.") from exc
+        raise SystemExit(f"{self.base_url}/models listed no model. Set LLM_MODEL.")
+
+    def _chat(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        body = {"model": self.model, "messages": messages, "tools": TOOLS, "tool_choice": "auto", "temperature": 0.2}
+        for attempt in range(1, 4):
+            try:
+                out = self._http("/chat/completions", body, LLM_TIMEOUT_S)
+                break
+            except (TimeoutError, urllib.error.URLError) as exc:
+                if attempt == 3:
+                    raise RuntimeError(f"LLM did not answer: {exc}") from exc
+                say(f"   (model slow or cold-starting, retry {attempt + 1}/3)")
+                time.sleep(2)
+        choices = out.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"LLM reply had no choices: {json.dumps(out)[:300]}")
+        return choices[0].get("message") or {}
+
+    def _tool(self, name: str, args: dict[str, Any]) -> Any:
+        if name == "get_status":
+            reply = self.gw.call("get_status")
+        elif name == "extract":
+            cols = args.get("columns")
+            reply = self.gw.call("extract", {"columns": cols} if isinstance(cols, list) and cols else {})
+        elif name == "apply_plan":
+            ops = args.get("ops")
+            if isinstance(ops, str):  # some models send the array as a JSON string
+                try:
+                    ops = json.loads(ops)
+                except ValueError:
+                    pass
+            if not isinstance(ops, list):
+                return {"error": "bad_request", "message": "ops must be a list"}
+            reply = self.gw.call("apply_plan", plan(*ops))
+        else:
+            return {"error": "unknown_tool", "message": name}
+        return reply.get("payload")
+
+    def turn(self, prompt: str, request_id: str = "") -> None:
+        """Run one user turn. With a request_id the answer also goes to the JMP chat box."""
+        def to_jmp(event: str, payload: dict[str, Any]) -> None:
+            if request_id and self.gw.ws is not None:
+                try:
+                    self.gw.send({"type": "event", "event": event, "payload": {"request_id": request_id, **payload}})
+                except Exception:  # noqa: BLE001 - the REPL still shows it
+                    pass
+
+        if not self._busy.acquire(blocking=False):
+            to_jmp("agent_reply", {"ok": False, "error": "busy", "message": "Still working on the last request."})
+            say("   (busy with the last request)")
+            return
+        self.cancel.clear()
+        try:
+            self.history.append({"role": "user", "content": prompt})
+            to_jmp("agent_progress", {"message": f"Thinking ({self.model})"})
+            for _ in range(MAX_TOOL_STEPS):
+                if self.cancel.is_set():
+                    to_jmp("agent_reply", {"ok": False, "error": "cancelled", "message": "Stopped."})
+                    say("Agent: stopped.")
+                    return
+                msg = self._chat([{"role": "system", "content": SYSTEM_PROMPT}, *self.history])
+                calls = msg.get("tool_calls") or []
+                entry: dict[str, Any] = {"role": "assistant", "content": msg.get("content") or ""}
+                if calls:
+                    entry["tool_calls"] = calls
+                self.history.append(entry)
+                if not calls:
+                    text = (msg.get("content") or msg.get("reasoning_content") or "").strip() or "(empty reply)"
+                    say(f"Agent: {text}")
+                    to_jmp("agent_reply", {"ok": True, "message": text})
+                    return
+                for call in calls:
+                    fn = call.get("function") or {}
+                    name = str(fn.get("name") or "")
+                    try:
+                        args = json.loads(fn.get("arguments") or "{}")
+                    except ValueError:
+                        args = {}
+                    say(f"   tool {name} {json.dumps(args)[:300]}")
+                    to_jmp("agent_progress", {"message": f"Running {name}"})
+                    try:
+                        result = self._tool(name, args if isinstance(args, dict) else {})
+                    except Exception as exc:  # noqa: BLE001 - the model sees the failure
+                        result = {"error": "tool_failed", "message": str(exc)}
+                    text = json.dumps(result, default=str)
+                    say(f"   -> {text[:300]}")
+                    self.history.append({"role": "tool", "tool_call_id": call.get("id") or name, "content": text})
+            msg_text = "Stopped: the model kept calling tools without a final answer."
+            say(f"Agent: {msg_text}")
+            to_jmp("agent_reply", {"ok": False, "error": "too_many_steps", "message": msg_text})
+        except Exception as exc:  # noqa: BLE001
+            say(f"Agent failed: {exc}")
+            to_jmp("agent_reply", {"ok": False, "error": "llm_error", "message": str(exc)[:400]})
+        finally:
+            self._busy.release()
 
 
 # ── REPL ──────────────────────────────────────────────────────────────────
@@ -257,11 +474,16 @@ def run_line(gw: Gateway, line: str, token: str) -> bool:
     if cmd == "hello":
         print(json.dumps(gw.hello, indent=2) if gw.hello else "No add-in connected yet.")
         return True
+    if cmd == "clear":
+        if gw.agent is not None:
+            gw.agent.history.clear()
+        print("Conversation cleared.")
+        return True
     if gw.ws is None:
         print("No add-in connected yet. In JMP: Add-Ins > Tymeline > Open Tymeline Agent > Local test.")
         return True
 
-    words = shlex.split(rest, posix=True) if cmd not in ("apply", "raw", "reply", "fail", "progress") else []
+    words = shlex.split(rest, posix=True) if cmd in ("status", "extract", "order", "fill", "numeric", "export") else []
 
     if cmd == "status":
         show(gw.call("get_status"))
@@ -350,8 +572,10 @@ def run_line(gw: Gateway, line: str, token: str) -> bool:
                 payload["error"] = "repl_error"
             gw.send({"type": "event", "event": "agent_reply", "payload": payload})
             gw.last_request_id = ""
+    elif gw.agent is not None:
+        gw.agent.turn(rest if cmd == "ask" else line.strip())
     else:
-        print(f"Unknown command {cmd!r}. Type `help`.")
+        print(f"Unknown command {cmd!r}. Type `help`. (Set LLM_BASE_URL to chat with a model.)")
     return True
 
 
@@ -360,9 +584,23 @@ def main() -> int:
     ap.add_argument("--host", default=DEFAULT_HOST, help="listen address (default 127.0.0.1)")
     ap.add_argument("--port", type=int, default=DEFAULT_PORT)
     ap.add_argument("--secret", default=DEFAULT_SECRET, help='shared secret (default "dev", what Local test sends)')
+    ap.add_argument("--base-url", default=os.environ.get("LLM_BASE_URL") or DEFAULT_LLM_BASE_URL, help="OpenAI-compatible /v1 URL (or LLM_BASE_URL)")
+    ap.add_argument("--model", default=os.environ.get("LLM_MODEL", ""), help="model id (or LLM_MODEL; default: first from /models)")
+    ap.add_argument("--no-llm", action="store_true", help="answer JMP chat by hand with `reply`")
     args = ap.parse_args()
 
     gw = Gateway(args.host, args.port, args.secret)
+    api_key = os.environ.get("LLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+    mid, msec = os.environ.get("MODAL_PROXY_TOKEN_ID", ""), os.environ.get("MODAL_PROXY_TOKEN_SECRET", "")
+    modal = (mid, msec) if mid and msec else None
+    if args.no_llm:
+        print("LLM off (--no-llm): answer JMP chat with `reply <text>`.")
+    elif not (api_key or modal):
+        print("LLM off: set MODAL_PROXY_TOKEN_ID and MODAL_PROXY_TOKEN_SECRET (or LLM_API_KEY) to chat with the model.")
+    else:
+        print(f"Connecting to the model at {args.base_url} (may take a minute if it is cold) ...")
+        gw.agent = Agent(gw, args.base_url, api_key, args.model, modal)
+        print(f"Model: {gw.agent.model}. JMP chat and plain text here go to it.")
     gw.start()
     url = f"ws://127.0.0.1:{args.port}{CONNECT_PATH}"
     token = make_token(url, args.secret)

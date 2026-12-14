@@ -333,6 +333,12 @@ class Agent:
             if data and data[0].get("id"):
                 return str(data[0]["id"])
         except Exception as exc:  # noqa: BLE001
+            if "HTTP 401" in str(exc) or "HTTP 403" in str(exc):
+                raise SystemExit(
+                    f"The model server refused the credentials ({exc}).\n"
+                    "Check MODAL_PROXY_TOKEN_ID (wk-...) and MODAL_PROXY_TOKEN_SECRET (ws-...): the token must be "
+                    "created in the same Modal workspace as the endpoint (Settings > Proxy Auth Tokens)."
+                ) from exc
             raise SystemExit(f"Could not read {self.base_url}/models ({exc}). Set LLM_MODEL.") from exc
         raise SystemExit(f"{self.base_url}/models listed no model. Set LLM_MODEL.")
 

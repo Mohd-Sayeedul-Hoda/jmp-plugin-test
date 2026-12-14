@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jmp-agent"
-version = "0.1.0"
+version = "0.2.0"
 description = "Tymeline JMP add-in: connects a JMP session to the Tymeline desktop plugin hub (agent_ws_v1, jmp_ops_v1)"
 readme = "README.md"
 # JMP 18 embeds Python 3.11; keep the code 3.11-compatible.

@@ -23,6 +23,10 @@ TOKEN_PREFIX = "TYM1."
 CONNECT_PATH = "/api/v1/integrations/plugin/connect"
 TRUSTED_GATEWAY_SUFFIXES = ("tymeline.app",)
 
+# The local test backend (autocad-agent-backend, `make run`) and its development secret.
+LOCAL_TEST_URL = "ws://127.0.0.1:9800/v1/plugin/connect"
+LOCAL_TEST_SECRET = "dev"
+
 UNAUTHORIZED_MESSAGE = (
     "Pairing rejected: the token is invalid, revoked or expired. "
     "Create a new token on the JMP tile in Tymeline and pair again."
@@ -67,6 +71,23 @@ def parse_token(raw: str | None) -> PairingToken:
     if not tok.url or not tok.token_id or not tok.secret:
         raise ValueError("Pairing token is incomplete. Create a new one in Tymeline.")
     return tok
+
+
+def make_token(url: str, secret: str, token_id: str = "local-test", display: str = "") -> str:
+    """Build a TYM1 token by hand, for a test backend that has no token minting.
+
+    The real hub mints tokens on the tool's tile; this is the same encoding, so the
+    plugin pairs with a test backend exactly as it would with Tymeline.
+    """
+    if not url.strip() or not secret.strip() or not token_id.strip():
+        raise ValueError("url, secret and token_id are required")
+    body = {"url": url.strip(), "token_id": token_id.strip(), "secret": secret.strip(), "display": display}
+    raw = json.dumps(body, separators=(",", ":")).encode("utf-8")
+    return TOKEN_PREFIX + base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def local_test_token(url: str = LOCAL_TEST_URL, secret: str = LOCAL_TEST_SECRET) -> str:
+    return make_token(url, secret, token_id="local-test", display="local test backend")
 
 
 def is_loopback_host(host: str) -> bool:

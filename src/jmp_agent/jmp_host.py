@@ -1,0 +1,387 @@
+"""JmpBackend: the open JMP data table, from inside JMP's embedded Python.
+
+Two channels into JMP, chosen to lean on as little of JMP's Python API as possible:
+
+- JSL through ``jmp.run_jsl`` for everything about structure: table name, path, row
+  count, each column's data type, modeling type and missing count, the selected
+  columns, and every write (new column, data type, modeling type, Set Values). A JSL
+  script cannot hand a value back to run_jsl, so each script writes its answer to a
+  temp file inside a Try and Python reads it. Errors come back the same way.
+- Python's ``jmp.current()`` for cell values, which only apply_plan and export need.
+  Values are read exactly (no text round trip), so a column written back keeps its
+  other values bit for bit.
+
+Main thread: JMP's API is not documented as thread-safe, and the socket runs in a
+background thread. Every JMP call therefore goes through MainThread: the socket thread
+queues the call and waits; the Tymeline window's JSL timer calls ``pump()`` on JMP's
+main thread a few times a second, which runs the queued calls.
+
+Atomicity: the plan runs on an in-memory copy (ops.apply_plan), and only the columns
+that changed are written. If a write fails, the columns already written are put back
+and the new ones deleted.
+
+Nothing here has run against JMP yet. ``diagnose()`` in jmp_entry reports what this
+JMP offers, so a mismatch can be fixed from its output.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import queue
+import tempfile
+import threading
+import time
+import uuid
+from typing import Any, Callable
+
+from jmp_agent import ops
+from jmp_agent.protocol import INTERNAL, JSL_FAILED, NO_TABLE, NOT_SUPPORTED, AgentError
+from jmp_agent.table import CHARACTER, NUMERIC, Column, Table, is_missing
+
+# How long the socket thread waits for JMP's main thread to run a call.
+MAIN_THREAD_TIMEOUT = 90.0
+
+
+class MainThread:
+    """Runs callables on the thread that calls pump() (JMP's main thread)."""
+
+    def __init__(self) -> None:
+        self._jobs: "queue.Queue[_Job]" = queue.Queue()
+        self._owner: int | None = None
+        self.last_pump = 0.0
+
+    def call(self, fn: Callable[[], Any], timeout: float = MAIN_THREAD_TIMEOUT) -> Any:
+        if threading.current_thread() is threading.main_thread() or threading.get_ident() == self._owner:
+            return fn()  # already on JMP's main thread: queueing would wait on ourselves
+        job = _Job(fn)
+        self._jobs.put(job)
+        if not job.done.wait(timeout):
+            job.abandoned = True
+            raise AgentError(INTERNAL, "JMP did not run the request in time. Keep the Tymeline window open while the agent works.")
+        if job.error is not None:
+            raise job.error
+        return job.result
+
+    def pump(self, max_jobs: int = 8) -> int:
+        """Run queued calls. Called on JMP's main thread by the window's timer."""
+        self._owner = threading.get_ident()
+        self.last_pump = time.monotonic()
+        ran = 0
+        while ran < max_jobs:
+            try:
+                job = self._jobs.get_nowait()
+            except queue.Empty:
+                break
+            if not job.abandoned:
+                job.run()
+            ran += 1
+        return ran
+
+
+class _Job:
+    def __init__(self, fn: Callable[[], Any]) -> None:
+        self.fn = fn
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
+        self.abandoned = False
+
+    def run(self) -> None:
+        try:
+            self.result = self.fn()
+        except BaseException as exc:  # noqa: BLE001 - handed back to the waiting thread
+            self.error = exc
+        finally:
+            self.done.set()
+
+
+class Direct:
+    """No main-thread hop: for a JMP session driven from one thread, and for tests."""
+
+    def call(self, fn: Callable[[], Any], timeout: float = MAIN_THREAD_TIMEOUT) -> Any:
+        return fn()
+
+
+# ── JSL text helpers ──────────────────────────────────────────────────────────
+
+
+def jsl_str(value: str) -> str:
+    """A JSL string literal. JSL escapes start with \\! ."""
+    out = (
+        str(value)
+        .replace("\\", "\\!\\")
+        .replace('"', '\\!"')
+        .replace("\r", "\\!r")
+        .replace("\n", "\\!n")
+        .replace("\t", "\\!t")
+    )
+    return f'"{out}"'
+
+
+def jsl_number(value: Any) -> str:
+    if is_missing(value):
+        return "."
+    f = float(value)
+    if math.isnan(f) or math.isinf(f):
+        return "."
+    return repr(f)
+
+
+def jsl_values(col: Column) -> str:
+    """Set Values argument: a matrix for numeric, a list for character."""
+    if col.data_type == NUMERIC:
+        return "[" + ", ".join(jsl_number(v) for v in col.values) + "]"
+    return "{" + ", ".join(jsl_str("" if is_missing(v) else str(v)) for v in col.values) + "}"
+
+
+def table_ref(name: str | None) -> str:
+    return f"Data Table( {jsl_str(name)} )" if name else "Current Data Table()"
+
+
+# Reads the table's structure. Fields are tab-separated, one record per line:
+#   T <name> <path> <n_rows> <n_cols>
+#   C <name> <data type> <modeling type> <n missing>
+#   S <selected column name>
+_META_JSL = """
+tymDt = {table};
+tymOut = "T\\!t" || (tymDt << Get Name) || "\\!t" || Char( Try( tymDt << Get Path, "" ) ) || "\\!t" ||
+    Char( N Rows( tymDt ) ) || "\\!t" || Char( N Cols( tymDt ) ) || "\\!n";
+For( tymI = 1, tymI <= N Cols( tymDt ), tymI++,
+    tymC = Column( tymDt, tymI );
+    tymOut ||= "C\\!t" || (tymC << Get Name) || "\\!t" || Char( tymC << Get Data Type ) || "\\!t" ||
+        Char( tymC << Get Modeling Type ) || "\\!t" || Char( Try( Col N Missing( tymC ), Try( N Missing( tymC << Get Values ), -1 ) ) ) || "\\!n";
+);
+tymSel = tymDt << Get Selected Columns;
+For( tymI = 1, tymI <= N Items( tymSel ), tymI++,
+    tymOut ||= "S\\!t" || (tymSel[tymI] << Get Name) || "\\!n";
+);
+tymResult = tymOut;
+"""
+
+
+class JmpBackend:
+    """The JMP session. ``main`` decides which thread JMP calls run on."""
+
+    def __init__(self, main: MainThread | Direct | None = None, jmp_module: Any = None) -> None:
+        if jmp_module is None:
+            try:
+                import jmp as jmp_module  # type: ignore[import-not-found,no-redef]  # only inside JMP
+            except ImportError as exc:
+                raise RuntimeError("JmpBackend runs only inside JMP's embedded Python") from exc
+        self._jmp = jmp_module
+        self._main = main or Direct()
+        self._tmp = tempfile.gettempdir()
+
+    # ── TableBackend ──────────────────────────────────────────────────────
+
+    def host_version(self) -> str:
+        return str(getattr(self._jmp, "__version__", "") or "unknown")
+
+    def current_table(self, name: str | None = None) -> Table:
+        return self._main.call(lambda: self._read(name, value_columns=()))
+
+    def apply_plan(self, plan: Any, table: str | None = None) -> tuple[Table, list[dict[str, Any]]]:
+        plan_ops = ops.validate_plan(plan)
+        for op in plan_ops:
+            if op["op"] == "run_jsl":
+                raise AgentError(NOT_SUPPORTED, "run_jsl is not enabled in this add-in")
+        return self._main.call(lambda: self._apply(plan, plan_ops, table))
+
+    def export(self, table: str | None, fmt: str) -> bytes:
+        if fmt != "csv":
+            raise AgentError(NOT_SUPPORTED, "only csv export is available for now")
+        t = self._main.call(lambda: self._read(table, value_columns=None))
+        return t.to_csv().encode("utf-8")
+
+    # ── reading ───────────────────────────────────────────────────────────
+
+    def _read(self, name: str | None, value_columns: tuple[str, ...] | None) -> Table:
+        """Structure from JSL; values for ``value_columns`` (None = all) from Python."""
+        meta = self._meta(name)
+        n_rows = meta["n_rows"]
+        wanted = None if value_columns is None else set(value_columns)
+        dt = self._python_table(meta["name"]) if (wanted is None or wanted) else None
+        columns = []
+        for c in meta["columns"]:
+            if dt is not None and (wanted is None or c["name"] in wanted) and c["data_type"] in (NUMERIC, CHARACTER):
+                values = self._values(dt, c["name"], n_rows, c["data_type"])
+            else:
+                values = [None] * n_rows  # not needed; never written back
+            columns.append(Column(c["name"], c["data_type"], c["modeling_type"], values))
+        t = Table(name=meta["name"], columns=columns, selected_columns=meta["selected"], document=meta["document"])
+        return _MetaTable.wrap(t, meta)
+
+    def _meta(self, name: str | None) -> dict[str, Any]:
+        try:
+            text = self._jsl(_META_JSL.replace("{table}", table_ref(name)))
+        except AgentError as exc:
+            if exc.code == JSL_FAILED:
+                what = f"no data table named {name}" if name else "no data table is open in JMP"
+                raise AgentError(NO_TABLE, f"{what} ({exc.message})") from exc
+            raise
+        out: dict[str, Any] = {"name": "", "document": "", "n_rows": 0, "columns": [], "selected": []}
+        for line in text.splitlines():
+            parts = line.split("\t")
+            if parts[0] == "T" and len(parts) >= 5:
+                out["name"], path = parts[1], parts[2]
+                # JMP gives a Windows path on Windows and a POSIX one on macOS.
+                out["document"] = path.replace("\\", "/").rsplit("/", 1)[-1] if path else parts[1]
+                out["n_rows"] = _int(parts[3])
+            elif parts[0] == "C" and len(parts) >= 5:
+                out["columns"].append({
+                    "name": parts[1], "data_type": parts[2], "modeling_type": parts[3], "n_missing": _int(parts[4]),
+                })
+            elif parts[0] == "S" and len(parts) >= 2:
+                out["selected"].append(parts[1])
+        if not out["name"]:
+            raise AgentError(NO_TABLE, "no data table is open in JMP")
+        return out
+
+    def _python_table(self, name: str) -> Any:
+        current = getattr(self._jmp, "current", None)
+        dt = current() if callable(current) else None
+        if dt is None:
+            raise AgentError(NO_TABLE, "no data table is open in JMP")
+        dt_name = str(getattr(dt, "name", "") or "")
+        if dt_name and dt_name != name:
+            raise AgentError(NO_TABLE, f"make {name} the current data table in JMP and try again")
+        return dt
+
+    def _values(self, dt: Any, column: str, n_rows: int, data_type: str) -> list[Any]:
+        try:
+            col = dt[column]
+        except Exception as exc:  # noqa: BLE001
+            raise AgentError(INTERNAL, f"could not read column {column} from JMP: {exc}") from exc
+        try:
+            raw = list(col)
+        except TypeError:
+            raw = [col[i] for i in range(n_rows)]
+        if len(raw) != n_rows:
+            raw = [col[i] for i in range(n_rows)]
+        if data_type == NUMERIC:
+            return [None if is_missing(v) else float(v) for v in raw]
+        return [None if is_missing(v) else str(v) for v in raw]
+
+    # ── writing ───────────────────────────────────────────────────────────
+
+    def _apply(self, plan: Any, plan_ops: list[dict[str, Any]], name: str | None) -> tuple[Table, list[dict[str, Any]]]:
+        needed: set[str] = set()
+        for op in plan_ops:
+            for key in ("column", "order_by"):
+                if isinstance(op.get(key), str):
+                    needed.add(op[key])
+            needed.update(g for g in op.get("group_by") or [] if isinstance(g, str))
+        before = self._read(name, value_columns=tuple(sorted(needed)))
+        after, results = ops.apply_plan(before, plan, run_jsl=None)
+
+        steps, undo = _diff_to_jsl(before, after)
+        if not steps:
+            return after, results
+        ref = table_ref(before.name)
+        try:
+            self._jsl("tymDt = " + ref + ";\n" + "\n".join(steps) + '\ntymResult = "ok";')
+        except AgentError as exc:
+            if undo:
+                try:
+                    self._jsl("tymDt = " + ref + ";\n" + "\n".join(undo) + '\ntymResult = "ok";')
+                except AgentError:
+                    pass
+            raise AgentError(exc.code, f"JMP refused the change, nothing was kept: {exc.message}") from exc
+        return after, results
+
+    # ── JSL ───────────────────────────────────────────────────────────────
+
+    def _jsl(self, body: str) -> str:
+        """Run JSL that sets tymResult; return it. JSL errors raise jsl_failed."""
+        path = os.path.join(self._tmp, f"tymeline-jsl-{uuid.uuid4().hex}.txt")
+        script = (
+            "Names Default To Here( 1 );\n"
+            "Try(\n"
+            f"{body}\n"
+            f"  Save Text File( {jsl_str(path)}, \"ok\\!n\" || Char( tymResult ) ),\n"
+            f"  Save Text File( {jsl_str(path)}, \"err\\!n\" || Char( exception_msg ) )\n"
+            ");\n"
+        )
+        try:
+            self._jmp.run_jsl(script)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except OSError as exc:
+                raise AgentError(INTERNAL, "JMP ran the script but wrote no answer") from exc
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        status, _, rest = text.partition("\n")
+        if status.strip() != "ok":
+            raise AgentError(JSL_FAILED, rest.strip()[:500] or "JSL failed")
+        return rest
+
+
+class _MetaTable(Table):
+    """A Table whose missing counts come from JMP when values were not read."""
+
+    _hint: dict[str, int]
+
+    @classmethod
+    def wrap(cls, t: Table, meta: dict[str, Any]) -> "_MetaTable":
+        out = cls(name=t.name, columns=t.columns, selected_columns=t.selected_columns, document=t.document)
+        out._hint = {c["name"]: c["n_missing"] for c in meta["columns"]}
+        out._read_values = {c.name for c in t.columns if any(v is not None for v in c.values)}
+        return out
+
+    def snapshot(self, only: list[str] | None = None) -> dict[str, Any]:
+        snap = super().snapshot(only)
+        for c in snap["columns"]:
+            if c["name"] not in getattr(self, "_read_values", set()) and c["name"] in self._hint:
+                c["n_missing"] = self._hint[c["name"]]
+        return snap
+
+
+def _diff_to_jsl(before: Table, after: Table) -> tuple[list[str], list[str]]:
+    """JSL that turns ``before`` into ``after``, and JSL that undoes it."""
+    steps: list[str] = []
+    undo: list[str] = []
+    for col in after.columns:
+        old = before.column(col.name)
+        ref = f"Column( tymDt, {jsl_str(col.name)} )"
+        if old is None:
+            steps.append(
+                f"tymDt << New Column( {jsl_str(col.name)}, {col.data_type}, {jsl_str(col.modeling_type)} );\n"
+                f"{ref} << Set Values( {jsl_values(col)} );"
+            )
+            undo.append(f"Try( tymDt << Delete Columns( {jsl_str(col.name)} ) );")
+            continue
+        changed_type = old.data_type != col.data_type
+        changed_mod = old.modeling_type != col.modeling_type
+        changed_values = _norm(old.values) != _norm(col.values)
+        if not (changed_type or changed_mod or changed_values):
+            continue
+        if changed_type:
+            steps.append(f"{ref} << Data Type( {col.data_type} );")
+            undo.append(f"Try( {ref} << Data Type( {old.data_type} ) );")
+        if changed_values:
+            steps.append(f"{ref} << Set Values( {jsl_values(col)} );")
+            undo.append(f"Try( {ref} << Set Values( {jsl_values(old)} ) );")
+        if changed_mod or changed_type:
+            steps.append(f"{ref} << Set Modeling Type( {jsl_str(col.modeling_type)} );")
+            undo.append(f"Try( {ref} << Set Modeling Type( {jsl_str(old.modeling_type)} ) );")
+    undo.reverse()
+    return steps, undo
+
+
+def _norm(values: list[Any]) -> list[Any]:
+    return [None if is_missing(v) else v for v in values]
+
+
+def _int(text: str) -> int:
+    try:
+        return int(float(text))
+    except ValueError:
+        return 0
+
+
+__all__ = ["JmpBackend", "MainThread", "Direct", "jsl_str", "jsl_values"]

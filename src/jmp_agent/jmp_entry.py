@@ -1,0 +1,250 @@
+"""What the Tymeline window in JMP calls (tymeline.jsl, through Python Submit).
+
+Every function here runs on JMP's main thread and returns quickly. The socket runs in
+a background thread; anything it wants to show is queued and handed to the window by
+pump(), which the window's timer calls a few times a second. pump() is also when
+queued JMP work (the agent's commands) runs, on the main thread.
+
+    setup(home)        once per window; home is the add-in folder
+    local_token()      a TYM1 token for the local test backend (127.0.0.1:9800, secret dev)
+    connect(token)     pair with token (or the saved pairing when token is empty) and connect
+    ask(prompt)        send a chat message to the agent
+    cancel()           stop the agent's current turn
+    pump()             run queued JMP work; returns new chat lines ('' if none)
+    status_text()      one line for the window's status bar
+    disconnect()
+    diagnose()         what this JMP offers (Python, jmp module, JSL bridge), for bug reports
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import sys
+import time
+import traceback
+from typing import Any
+
+from jmp_agent import device_id, pairing, paths
+from jmp_agent.jmp_host import JmpBackend, MainThread
+from jmp_agent.protocol import EVENT_AGENT_PROGRESS, EVENT_AGENT_REPLY, AgentError
+from jmp_agent.service import CommandService
+from jmp_agent.version import PLUGIN_VERSION
+from jmp_agent.ws_client import (
+    CONNECTED,
+    CONNECTING,
+    STOPPED_UNAUTHORIZED,
+    STOPPED_UNTRUSTED,
+    WsClient,
+)
+
+_LOG = logging.getLogger("jmp_agent.entry")
+
+# Give the socket thread a moment on every tick, in case JMP keeps Python's lock
+# between Python Submit calls.
+_TICK_YIELD_SECONDS = 0.03
+
+
+class _State:
+    def __init__(self) -> None:
+        self.home = ""
+        self.main = MainThread()
+        self.backend: JmpBackend | None = None
+        self.client: WsClient | None = None
+        self.token: pairing.PairingToken | None = None
+        self.lines: "queue.Queue[str]" = queue.Queue()
+        self.request_id = ""
+
+
+_S = _State()
+
+
+def setup(home: str = "") -> str:
+    _S.home = home
+    _log_to_file()
+    if _S.backend is None:
+        try:
+            _S.backend = JmpBackend(_S.main)
+        except RuntimeError as exc:
+            return f"Tymeline: {exc}"
+    saved = pairing.load_pairing()
+    hint = f"Saved pairing: {saved.url}" if saved else "Not paired yet. Click Local test, or paste a token from Tymeline."
+    return f"Tymeline for JMP {PLUGIN_VERSION}. {hint}"
+
+
+def local_token() -> str:
+    return pairing.local_test_token()
+
+
+def connect(token_text: str = "") -> str:
+    if _S.backend is None:
+        return "Tymeline: run setup first (reopen the Tymeline window)."
+    text = (token_text or "").strip()
+    try:
+        tok = pairing.parse_token(text) if text else pairing.load_pairing()
+    except ValueError as exc:
+        return f"Tymeline: {exc}"
+    if tok is None:
+        return "Tymeline: paste a token first, or click Local test."
+    if not pairing.is_trusted_gateway(tok.url):
+        return f"Tymeline: {pairing.UNTRUSTED_GATEWAY_MESSAGE}"
+    if text:
+        pairing.save_pairing(tok)
+    disconnect()
+
+    backend = _S.backend
+    client_ref: list[WsClient] = []
+    service = CommandService(backend, connected=lambda: bool(client_ref) and client_ref[0].state == CONNECTED)
+
+    def document() -> str:
+        # Asked on the socket thread at hello; give JMP's main thread a short chance.
+        try:
+            return _S.main.call(lambda: backend.current_table().document, timeout=3)
+        except Exception:  # noqa: BLE001 - hello goes out without a document
+            return ""
+
+    client = WsClient(
+        tok, service, device_id.get_or_create(),
+        notify=lambda msg: _S.lines.put(f"Tymeline: {msg}"),
+        document=document,
+        on_event=_on_event,
+        host_version=backend.host_version,
+    )
+    client_ref.append(client)
+    _S.client, _S.token = client, tok
+    client.start()
+    return f"Tymeline: connecting to {tok.url} ..."
+
+
+def ask(prompt: str) -> str:
+    client = _S.client
+    if client is None or client.state != CONNECTED:
+        return "Tymeline: not connected. Click Connect first."
+    try:
+        _S.request_id = client.ask(prompt)
+    except (ValueError, RuntimeError) as exc:
+        return f"Tymeline: {exc}"
+    except Exception as exc:  # noqa: BLE001
+        return f"Tymeline: could not send: {exc}"
+    return ""
+
+
+def cancel() -> str:
+    if _S.client is not None and _S.request_id:
+        try:
+            _S.client.cancel(_S.request_id)
+        except Exception:  # noqa: BLE001
+            pass
+        return "Tymeline: asked the agent to stop."
+    return ""
+
+
+def pump() -> str:
+    try:
+        _S.main.pump()
+    except Exception:  # noqa: BLE001 - a failing job reports through its own reply
+        _LOG.exception("pump failed")
+    time.sleep(_TICK_YIELD_SECONDS)
+    out = []
+    while True:
+        try:
+            out.append(_S.lines.get_nowait())
+        except queue.Empty:
+            break
+    return "\n".join(out)
+
+
+def status_text() -> str:
+    client = _S.client
+    if client is None:
+        return "Not connected"
+    state = client.state
+    where = _S.token.url if _S.token else ""
+    if state == CONNECTED:
+        return f"Connected to {where}"
+    if state == CONNECTING:
+        return f"Connecting to {where} ..."
+    if state == STOPPED_UNAUTHORIZED:
+        return "Token refused. Paste a new token and Connect."
+    if state == STOPPED_UNTRUSTED:
+        return "Refused: that token points outside Tymeline."
+    return "Not connected"
+
+
+def disconnect() -> str:
+    client, _S.client = _S.client, None
+    if client is not None:
+        client.stop(timeout=0)
+        return "Tymeline: disconnected."
+    return ""
+
+
+def diagnose() -> str:
+    """A plain-text report to paste back to the developer."""
+    lines = [f"Tymeline for JMP {PLUGIN_VERSION}", f"Python {sys.version.split()[0]} on {sys.platform}"]
+    lines.append(f"Add-in folder: {_S.home or '(not set)'}")
+    lines.append(f"Config folder: {paths.config_dir()}")
+    try:
+        import websockets
+
+        lines.append(f"websockets {getattr(websockets, '__version__', '?')} from {websockets.__file__}")
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"websockets: NOT importable ({exc}). Fix: import jmputils; jmputils.jpip('install', 'websockets')")
+    try:
+        import jmp  # type: ignore[import-not-found]
+
+        lines.append(f"jmp module: version={getattr(jmp, '__version__', '?')}")
+        lines.append("jmp has: " + ", ".join(n for n in dir(jmp) if not n.startswith("_")))
+        dt = jmp.current() if hasattr(jmp, "current") else None
+        lines.append(f"jmp.current(): {type(dt).__name__} name={getattr(dt, 'name', '?')!r}")
+        if dt is not None:
+            lines.append("table has: " + ", ".join(n for n in dir(dt) if not n.startswith("_")))
+            try:
+                col = dt[0]
+                lines.append(f"dt[0]: {type(col).__name__} name={getattr(col, 'name', '?')!r}")
+                lines.append("column has: " + ", ".join(n for n in dir(col) if not n.startswith("_")))
+                lines.append(f"first values: {list(col)[:3]!r}")
+            except Exception as exc:  # noqa: BLE001
+                lines.append(f"reading dt[0] failed: {exc!r}")
+    except Exception as exc:  # noqa: BLE001
+        lines.append(f"jmp module: NOT importable ({exc})")
+    if _S.backend is not None:
+        try:
+            t = _S.backend.current_table()
+            snap = t.snapshot()
+            lines.append(f"JSL bridge OK: table {snap['table']!r}, {snap['n_rows']} rows, {snap['n_cols']} columns")
+            for c in snap["columns"][:10]:
+                lines.append(f"  {c['name']}: {c['data_type']} / {c['modeling_type']}, {c['n_missing']} missing")
+        except AgentError as exc:
+            lines.append(f"JSL bridge: {exc.code}: {exc.message}")
+        except Exception:  # noqa: BLE001
+            lines.append("JSL bridge failed:\n" + traceback.format_exc(limit=3))
+    lines.append(f"Connection: {status_text()}")
+    return "\n".join(lines)
+
+
+def _on_event(event: str, payload: dict[str, Any]) -> None:
+    message = str(payload.get("message") or "").strip()
+    if event == EVENT_AGENT_PROGRESS:
+        if message:
+            _S.lines.put(f"   ... {message}")
+    elif event == EVENT_AGENT_REPLY:
+        if payload.get("ok"):
+            _S.lines.put(f"Agent: {message or 'Done.'}")
+        else:
+            code = payload.get("error") or "error"
+            _S.lines.put(f"Agent ({code}): {message}")
+
+
+def _log_to_file() -> None:
+    root = logging.getLogger("jmp_agent")
+    if any(getattr(h, "_tymeline", False) for h in root.handlers):
+        return
+    try:
+        handler = logging.FileHandler(paths.config_dir() / "jmp-agent.log", encoding="utf-8")
+    except OSError:
+        return
+    handler._tymeline = True  # type: ignore[attr-defined]
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)

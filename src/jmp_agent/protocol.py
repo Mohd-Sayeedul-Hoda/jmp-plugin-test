@@ -21,6 +21,13 @@ PING = "ping"
 PONG = "pong"
 EVENT_HELLO = "hello"
 
+# Agent chat events (agent_ws_v1). The plugin sends agent_request and agent_cancel;
+# the backend answers with agent_progress (zero or more) and one agent_reply.
+EVENT_AGENT_REQUEST = "agent_request"
+EVENT_AGENT_CANCEL = "agent_cancel"
+EVENT_AGENT_PROGRESS = "agent_progress"
+EVENT_AGENT_REPLY = "agent_reply"
+
 # Commands the JMP manifest advertises. Anything else answers not_supported.
 GET_STATUS = "get_status"
 EXTRACT = "extract"

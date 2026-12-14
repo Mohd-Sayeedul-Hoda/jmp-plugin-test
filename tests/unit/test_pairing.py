@@ -67,3 +67,12 @@ def test_load_ignores_garbage(tmp_path):
     path = tmp_path / "pairing.json"
     path.write_text("not json")
     assert pairing.load_pairing(path) is None
+
+
+def test_make_token_round_trips_and_local_test_is_trusted():
+    from jmp_agent.pairing import LOCAL_TEST_URL, is_trusted_gateway, local_test_token, make_token, parse_token
+
+    tok = parse_token(make_token("wss://hub.tymeline.app/x", "s3cret", token_id="t-1", display="me"))
+    assert (tok.url, tok.token_id, tok.secret, tok.display) == ("wss://hub.tymeline.app/x", "t-1", "s3cret", "me")
+    local = parse_token(local_test_token())
+    assert local.url == LOCAL_TEST_URL and local.secret == "dev" and is_trusted_gateway(local.url)

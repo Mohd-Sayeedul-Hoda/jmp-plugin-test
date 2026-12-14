@@ -9,6 +9,9 @@ Connection rules, shared with the AutoCAD and KiCad plugins:
   - Authorization: Bearer <secret> and X-Tymeline-Token-Id: <token_id> on the upgrade;
   - hello is the first frame; app-level {"type":"ping"} is answered with pong;
   - a dropped socket reconnects with backoff; HTTP 401 stops for good (revoked token).
+
+Agent chat: ask() sends agent_request; agent_progress and agent_reply events from the
+backend go to on_event. Commands the agent sends back are served as above.
 """
 
 from __future__ import annotations
@@ -16,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import uuid
 from typing import Any, Callable
 
 from websockets.exceptions import ConnectionClosed, InvalidStatus
@@ -28,6 +32,10 @@ from jmp_agent.protocol import (
     COMMANDS,
     ERROR,
     EVENT,
+    EVENT_AGENT_CANCEL,
+    EVENT_AGENT_PROGRESS,
+    EVENT_AGENT_REPLY,
+    EVENT_AGENT_REQUEST,
     EVENT_HELLO,
     INTERNAL,
     MAX_INBOUND_MESSAGE_BYTES,
@@ -61,6 +69,8 @@ class WsClient:
         notify: Callable[[str], None] | None = None,
         delay: Callable[[int], float] = backoff.delay_seconds,
         document: Callable[[], str] | None = None,
+        on_event: Callable[[str, dict[str, Any]], None] | None = None,
+        host_version: Callable[[], str] | None = None,
     ) -> None:
         self._token = token
         self._url = url or token.url
@@ -69,6 +79,9 @@ class WsClient:
         self._notify = notify or (lambda msg: _LOG.info(msg))
         self._delay = delay
         self._document = document or (lambda: "")
+        self._on_event = on_event or (lambda event, payload: None)
+        self._host_version = host_version
+        self._send_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._ws: ClientConnection | None = None
@@ -102,6 +115,26 @@ class WsClient:
                 pass
         if self._thread and self._thread is not threading.current_thread():
             self._thread.join(timeout)
+
+    def ask(self, prompt: str, confirmation_required: bool = False) -> str:
+        """Start an agent turn. Returns its request_id; replies arrive through on_event."""
+        text = (prompt or "").strip()
+        if not text:
+            raise ValueError("prompt is empty")
+        ws = self._ws
+        if ws is None or self.state != CONNECTED:
+            raise RuntimeError("not connected")
+        request_id = uuid.uuid4().hex
+        self._send(ws, {"type": EVENT, "event": EVENT_AGENT_REQUEST, "payload": {
+            "request_id": request_id, "prompt": text, "confirmation_required": confirmation_required,
+        }})
+        return request_id
+
+    def cancel(self, request_id: str) -> None:
+        ws = self._ws
+        if ws is None or not request_id:
+            return
+        self._send(ws, {"type": EVENT, "event": EVENT_AGENT_CANCEL, "payload": {"request_id": request_id}})
 
     def drop(self) -> None:
         """Close the current socket but keep running (tests, 'reconnect' button)."""
@@ -170,7 +203,7 @@ class WsClient:
                     self._send(ws, reply)
 
     def _hello(self) -> dict[str, Any]:
-        return {
+        hello: dict[str, Any] = {
             "protocol_version": PROTOCOL_VERSION,
             "device_id": self._device_id,
             "cad_kind": CAD_KIND,
@@ -179,6 +212,12 @@ class WsClient:
             "supported_schemas": [OPS_SCHEMA],
             "confirmation_required": False,
         }
+        if self._host_version is not None:
+            try:
+                hello["jmp_version"] = self._host_version()
+            except Exception:  # noqa: BLE001 - a version is nice to have, never required
+                pass
+        return hello
 
     def handle_frame(self, raw: str | bytes) -> dict[str, Any] | None:
         """Decode one inbound frame and return the reply frame, if any."""
@@ -191,7 +230,15 @@ class WsClient:
         kind = frame.get("type")
         if kind == PING:
             return {"type": PONG}
-        if kind in (PONG, RESPONSE, ERROR, EVENT) or not isinstance(kind, str):
+        if kind == EVENT:
+            event, payload = frame.get("event"), frame.get("payload")
+            if event in (EVENT_AGENT_PROGRESS, EVENT_AGENT_REPLY) and isinstance(payload, dict):
+                try:
+                    self._on_event(event, payload)
+                except Exception:  # noqa: BLE001 - a UI callback must not kill the socket
+                    _LOG.exception("on_event failed for %s", event)
+            return None
+        if kind in (PONG, RESPONSE, ERROR) or not isinstance(kind, str):
             return None
         frame_id = frame.get("id", "")
         try:
@@ -206,7 +253,9 @@ class WsClient:
             return {"id": frame_id, "type": ERROR, "payload": {"error": INTERNAL, "message": str(exc)[:500]}}
 
     def _send(self, ws: ClientConnection, frame: dict[str, Any]) -> None:
-        ws.send(json.dumps(frame, separators=(",", ":")))
+        # ask() runs on the caller's thread, replies on the socket thread.
+        with self._send_lock:
+            ws.send(json.dumps(frame, separators=(",", ":")))
 
     def _set(self, state: str) -> None:
         with self._lock:

@@ -3,9 +3,7 @@
 MemoryBackend holds Table objects in Python. It backs the tests and `jmp-agent run
 --demo`, and it is the reference for what JmpBackend must do.
 
-JmpBackend is the real one, inside JMP's embedded Python. It is a stub until the JMP
-trial is available: nothing in it has run against JMP, so every method refuses with
-not_supported rather than guess at JMP's API. See docs/DESIGN.md, "Needs JMP".
+JmpBackend, the real one inside JMP's embedded Python, lives in jmp_host.py.
 """
 
 from __future__ import annotations
@@ -65,27 +63,3 @@ class MemoryBackend:
         if fmt != "csv":
             raise AgentError(NOT_SUPPORTED, "only csv export is available outside JMP")
         return t.to_csv().encode("utf-8")
-
-
-class JmpBackend:
-    """The JMP session itself. Stub until the trial: see the module docstring."""
-
-    def __init__(self) -> None:
-        try:
-            import jmp  # type: ignore[import-not-found]  # only exists inside JMP
-        except ImportError as exc:
-            raise RuntimeError("JmpBackend runs only inside JMP's embedded Python") from exc
-        self._jmp = jmp
-
-    def host_version(self) -> str:
-        return str(getattr(self._jmp, "__version__", "unknown"))
-
-    def current_table(self, name: str | None = None) -> Table:
-        raise AgentError(NOT_SUPPORTED, "reading a JMP data table is not implemented yet (needs the JMP trial)")
-
-    def apply_plan(self, plan: Any, table: str | None = None) -> tuple[Table, list[dict[str, Any]]]:
-        ops.validate_plan(plan)
-        raise AgentError(NOT_SUPPORTED, "applying plans in JMP is not implemented yet (needs the JMP trial)")
-
-    def export(self, table: str | None, fmt: str) -> bytes:
-        raise AgentError(NOT_SUPPORTED, "export from JMP is not implemented yet (needs the JMP trial)")

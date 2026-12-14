@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-16"?>
+<jm:menu_and_toolbar_customizations xmlns:jm="http://www.jmp.com/ns/menu" version="3">
+  <jm:insert_in_main_menu>
+    <jm:insert_in_menu>
+      <jm:name>ADD-INS</jm:name>
+      <jm:insert_after>
+        <jm:name></jm:name>
+        <jm:menu>
+          <jm:name>COM.TYMELINE.JMP</jm:name>
+          <jm:caption>Tymeline</jm:caption>
+          <jm:command>
+            <jm:name>COM.TYMELINE.JMP.OPEN</jm:name>
+            <jm:caption>Open Tymeline Agent</jm:caption>
+            <jm:action type="path">$ADDIN_HOME(com.tymeline.jmp)\tymeline.jsl</jm:action>
+            <jm:icon type="None"></jm:icon>
+          </jm:command>
+        </jm:menu>
+      </jm:insert_after>
+    </jm:insert_in_menu>
+  </jm:insert_in_main_menu>
+</jm:menu_and_toolbar_customizations>

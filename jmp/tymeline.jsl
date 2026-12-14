@@ -1,0 +1,147 @@
+// Tymeline for JMP: chat with a Tymeline agent about the open data table.
+//
+// Opened from Add-Ins > Tymeline > Open Tymeline Agent, or by opening this file in
+// JMP and running it (Edit > Run Script). Row values never leave this computer: the
+// agent sees column names, types and missing counts only.
+//
+// The work happens in Python (python/jmp_agent, see jmp_entry.py). This window only
+// shows the chat and runs a timer that lets queued JMP work run on JMP's main thread.
+
+Names Default To Here( 1 );
+
+// Bring an open Tymeline window to the front instead of opening a second one.
+If( Try( ::tymRunning == 1 & (::tymWin << Get Window Title) != "", 0 ),
+	::tymWin << Bring Window To Front;
+	Stop();
+);
+
+// Where python/jmp_agent lives: the installed add-in, else this script's folder.
+tymHome = "";
+Try( tymHome = Convert File Path( "$ADDIN_HOME(com.tymeline.jmp)", Absolute, Windows ) );
+If( tymHome == "" | !Directory Exists( tymHome ),
+	tymHome = Convert File Path( Get Default Directory(), Absolute, Windows )
+);
+
+tymSetupOk = 1;
+Try(
+	Python Send( tymHome );
+	Python Submit( "\[
+import sys, os
+_tym_py = os.path.join(tymHome, 'python')
+if os.path.isdir(_tym_py) and _tym_py not in sys.path:
+    sys.path.insert(0, _tym_py)
+import jmp_agent.jmp_entry as tymeline_entry
+tymSetup = tymeline_entry.setup(tymHome)
+]\" );
+	tymSetupText = Python Get( tymSetup );
+,
+	tymSetupOk = 0;
+	tymSetupText = "Tymeline could not start its Python part: " || Char( exception_msg ) ||
+		"\!nFolder: " || tymHome ||
+		"\!nIf the message mentions websockets, run this in a Python script window: import jmputils; jmputils.jpip('install', 'websockets')";
+);
+
+::tymAppend = Function( {line},
+	{old},
+	If( !Is Empty( line ) & Length( line ) > 0,
+		old = ::tymLog << Get Text;
+		If( Length( old ) > 0,
+			::tymLog << Set Text( old || "\!n" || line ),
+			::tymLog << Set Text( line )
+		);
+	)
+);
+
+::tymConnect = Function( {},
+	{tymToken},
+	tymToken = ::tymTokenBox << Get Text;
+	Python Send( tymToken );
+	Python Submit( "tymMsg = tymeline_entry.connect(tymToken)" );
+	::tymAppend( Python Get( tymMsg ) );
+);
+
+::tymLocalTest = Function( {},
+	Python Submit( "tymMsg = tymeline_entry.local_token()" );
+	::tymTokenBox << Set Text( Python Get( tymMsg ) );
+	::tymConnect();
+);
+
+::tymSend = Function( {},
+	{tymPrompt},
+	tymPrompt = ::tymAskBox << Get Text;
+	If( Length( Trim( tymPrompt ) ) > 0,
+		::tymAskBox << Set Text( "" );
+		::tymAppend( "You: " || tymPrompt );
+		Python Send( tymPrompt );
+		Python Submit( "tymMsg = tymeline_entry.ask(tymPrompt)" );
+		::tymAppend( Python Get( tymMsg ) );
+	);
+);
+
+::tymStop = Function( {},
+	Python Submit( "tymMsg = tymeline_entry.cancel()" );
+	::tymAppend( Python Get( tymMsg ) );
+);
+
+::tymDisconnect = Function( {},
+	Python Submit( "tymMsg = tymeline_entry.disconnect()" );
+	::tymAppend( Python Get( tymMsg ) );
+);
+
+::tymDiagnose = Function( {},
+	Python Submit( "tymMsg = tymeline_entry.diagnose()" );
+	::tymAppend( "----- Diagnostics (copy this when reporting a problem) -----" );
+	::tymAppend( Python Get( tymMsg ) );
+	::tymAppend( "-----" );
+);
+
+// Runs a few times a second while the window is open: queued JMP work, new chat lines, status.
+::tymTick = Function( {},
+	If( ::tymRunning == 1,
+		Try(
+			Python Submit( "tymOut = tymeline_entry.pump()\!ntymState = tymeline_entry.status_text()" );
+			::tymAppend( Python Get( tymOut ) );
+			::tymStatus << Set Text( Python Get( tymState ) );
+		,
+			::tymAppend( "Tymeline: " || Char( exception_msg ) )
+		);
+		Schedule( 0.25, ::tymTick() );
+	)
+);
+
+::tymRunning = 0;
+::tymWin = New Window( "Tymeline Agent",
+	<<On Close(
+		::tymRunning = 0;
+		Try( Python Submit( "tymeline_entry.disconnect()" ) );
+		1;
+	),
+	V List Box(
+		Text Box( "Chat with your Tymeline agent about the open data table. Only column information leaves this computer." ),
+		Spacer Box( Size( 1, 6 ) ),
+		H List Box(
+			Text Box( "Token  " ),
+			::tymTokenBox = Text Edit Box( "", <<Set Width( 330 ), <<Password Style( 1 ) ),
+			Button Box( "Connect", ::tymConnect() ),
+			Button Box( "Local test", ::tymLocalTest() ),
+			Button Box( "Disconnect", ::tymDisconnect() )
+		),
+		::tymStatus = Text Box( "Not connected" ),
+		Spacer Box( Size( 1, 6 ) ),
+		Scroll Box( Size( 660, 380 ), ::tymLog = Text Box( "", <<Set Wrap( 640 ) ) ),
+		Spacer Box( Size( 1, 6 ) ),
+		H List Box(
+			::tymAskBox = Text Edit Box( "", <<Set Width( 470 ) ),
+			Button Box( "Send", ::tymSend() ),
+			Button Box( "Stop", ::tymStop() ),
+			Button Box( "Diagnostics", ::tymDiagnose() )
+		)
+	)
+);
+
+::tymAppend( tymSetupText );
+If( tymSetupOk,
+	::tymAppend( "Open a data table, click Local test (or paste a token and click Connect), then type a message and click Send." );
+	::tymRunning = 1;
+	::tymTick();
+);

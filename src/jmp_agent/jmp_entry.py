@@ -1,9 +1,10 @@
 """What the Tymeline window in JMP calls (tymeline.jsl, through Python Submit).
 
-Every function here runs on JMP's main thread and returns quickly. The socket runs in
-a background thread; anything it wants to show is queued and handed to the window by
-pump(), which the window's timer calls a few times a second. pump() is also when
-queued JMP work (the agent's commands) runs, on the main thread.
+Every function here runs on JMP's main thread and returns quickly. There are no
+threads: JMP keeps Python's lock between Python Submit calls, so a socket thread
+would starve. The window's timer calls pump() a few times a second; pump() does the
+socket work that is ready (PolledWsClient.poll), serves the agent's commands on this
+thread, and hands new chat lines to the window.
 
     setup(home)        once per window; home is the add-in folder
     local_token()      a TYM1 token for the local test backend (127.0.0.1:9800, secret dev)
@@ -35,14 +36,13 @@ from jmp_agent.ws_client import (
     CONNECTING,
     STOPPED_UNAUTHORIZED,
     STOPPED_UNTRUSTED,
-    WsClient,
 )
+from jmp_agent.ws_poll import PolledWsClient
 
 _LOG = logging.getLogger("jmp_agent.entry")
 
-# Give the socket thread a moment on every tick, in case JMP keeps Python's lock
-# between Python Submit calls.
-_TICK_YIELD_SECONDS = 0.03
+# connect() polls this long itself, so connecting works even if the timer does not.
+_CONNECT_WAIT_SECONDS = 2.0
 
 
 class _State:
@@ -50,10 +50,11 @@ class _State:
         self.home = ""
         self.main = MainThread()
         self.backend: JmpBackend | None = None
-        self.client: WsClient | None = None
+        self.client: PolledWsClient | None = None
         self.token: pairing.PairingToken | None = None
         self.lines: "queue.Queue[str]" = queue.Queue()
         self.request_id = ""
+        self.pumps = 0
 
 
 _S = _State()
@@ -93,17 +94,16 @@ def connect(token_text: str = "") -> str:
     disconnect()
 
     backend = _S.backend
-    client_ref: list[WsClient] = []
+    client_ref: list[PolledWsClient] = []
     service = CommandService(backend, connected=lambda: bool(client_ref) and client_ref[0].state == CONNECTED)
 
     def document() -> str:
-        # Asked on the socket thread at hello; give JMP's main thread a short chance.
         try:
             return _S.main.call(lambda: backend.current_table().document, timeout=3)
         except Exception:  # noqa: BLE001 - hello goes out without a document
             return ""
 
-    client = WsClient(
+    client = PolledWsClient(
         tok, service, device_id.get_or_create(),
         notify=lambda msg: _S.lines.put(f"Tymeline: {msg}"),
         document=document,
@@ -113,6 +113,11 @@ def connect(token_text: str = "") -> str:
     client_ref.append(client)
     _S.client, _S.token = client, tok
     client.start()
+    deadline = time.monotonic() + _CONNECT_WAIT_SECONDS
+    while client.state == CONNECTING and client.connections == 0 and time.monotonic() < deadline:
+        _S.main.pump()
+        client.poll()
+        time.sleep(0.02)
     return f"Tymeline: connecting to {tok.url} ..."
 
 
@@ -140,11 +145,17 @@ def cancel() -> str:
 
 
 def pump() -> str:
+    _S.pumps += 1
     try:
         _S.main.pump()
     except Exception:  # noqa: BLE001 - a failing job reports through its own reply
         _LOG.exception("pump failed")
-    time.sleep(_TICK_YIELD_SECONDS)
+    client = _S.client
+    if client is not None:
+        try:
+            client.poll()
+        except Exception:  # noqa: BLE001 - poll() handles its own failures; never break the timer
+            _LOG.exception("poll failed")
     out = []
     while True:
         try:
@@ -220,6 +231,9 @@ def diagnose() -> str:
         except Exception:  # noqa: BLE001
             lines.append("JSL bridge failed:\n" + traceback.format_exc(limit=3))
     lines.append(f"Connection: {status_text()}")
+    last = _S.main.last_pump
+    ago = f"{time.monotonic() - last:.1f}s ago" if last else "never"
+    lines.append(f"Timer: pump() ran {_S.pumps} times, last {ago}" + ("" if _S.pumps else " (the window's timer is not running)"))
     return "\n".join(lines)
 
 

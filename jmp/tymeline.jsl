@@ -58,6 +58,7 @@ tymSetup = tymeline_entry.setup(tymHome)
 	Python Send( tymToken );
 	Python Submit( "tymMsg = tymeline_entry.connect(tymToken)" );
 	::tymAppend( Python Get( tymMsg ) );
+	::tymTick();
 );
 
 ::tymLocalTest = Function( {},
@@ -75,6 +76,7 @@ tymSetup = tymeline_entry.setup(tymHome)
 		Python Send( tymPrompt );
 		Python Submit( "tymMsg = tymeline_entry.ask(tymPrompt)" );
 		::tymAppend( Python Get( tymMsg ) );
+		::tymTick();
 	);
 );
 
@@ -89,23 +91,30 @@ tymSetup = tymeline_entry.setup(tymHome)
 );
 
 ::tymDiagnose = Function( {},
+	::tymTick();
 	Python Submit( "tymMsg = tymeline_entry.diagnose()" );
 	::tymAppend( "----- Diagnostics (copy this when reporting a problem) -----" );
 	::tymAppend( Python Get( tymMsg ) );
 	::tymAppend( "-----" );
 );
 
-// Runs a few times a second while the window is open: queued JMP work, new chat lines, status.
+// One tick: socket work, the agent's commands, new chat lines, status. The buttons call it too.
 ::tymTick = Function( {},
+	Try(
+		Python Submit( "tymOut = tymeline_entry.pump()\!ntymState = tymeline_entry.status_text()" );
+		::tymAppend( Python Get( tymOut ) );
+		::tymStatus << Set Text( Python Get( tymState ) );
+	,
+		::tymAppend( "Tymeline: " || Char( exception_msg ) )
+	);
+);
+
+// Runs a few times a second while the window is open. Schedule() is given the name of a
+// stored expression that reschedules itself, the pattern JMP's Scripting Guide shows.
+::tymTimer = Expr(
 	If( ::tymRunning == 1,
-		Try(
-			Python Submit( "tymOut = tymeline_entry.pump()\!ntymState = tymeline_entry.status_text()" );
-			::tymAppend( Python Get( tymOut ) );
-			::tymStatus << Set Text( Python Get( tymState ) );
-		,
-			::tymAppend( "Tymeline: " || Char( exception_msg ) )
-		);
-		Schedule( 0.25, ::tymTick() );
+		::tymTick();
+		Schedule( 0.25, ::tymTimer );
 	)
 );
 
@@ -143,5 +152,5 @@ tymSetup = tymeline_entry.setup(tymHome)
 If( tymSetupOk,
 	::tymAppend( "Open a data table, click Local test (or paste a token and click Connect), then type a message and click Send." );
 	::tymRunning = 1;
-	::tymTick();
+	::tymTimer;
 );

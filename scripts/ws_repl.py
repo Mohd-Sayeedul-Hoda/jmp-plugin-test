@@ -45,6 +45,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import shlex
 import sys
 import threading
@@ -629,6 +630,15 @@ def main() -> int:
         return os.environ.get(name, "").strip().strip('"').strip("'").strip()
 
     mid, msec = env("MODAL_PROXY_TOKEN_ID"), env("MODAL_PROXY_TOKEN_SECRET")
+    # The whole token "wk-<id>.ws-<secret>" (or "wk-...:ws-...") pasted into either variable.
+    for whole in (mid, msec):
+        m = re.fullmatch(r"(wk-[^.:\s]+)[.:\s]+(ws-\S+)", whole)
+        if m:
+            mid, msec = m.group(1), m.group(2)
+            break
+    if mid.lower().startswith("http"):
+        print("Note: MODAL_PROXY_TOKEN_ID holds a URL; ignoring it. The model URL comes from LLM_BASE_URL or --base-url.")
+        mid = ""
     modal = (mid, msec) if mid and msec else None
     # Modal proxy tokens win over a stray OPENAI_API_KEY; LLM_API_KEY is an explicit choice.
     api_key = env("LLM_API_KEY") or ("" if modal else env("OPENAI_API_KEY"))

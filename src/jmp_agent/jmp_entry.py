@@ -14,7 +14,7 @@ thread, and hands new chat lines to the window.
     pump()             run queued JMP work; returns new chat lines ('' if none)
     status_text()      one line for the window's status bar
     disconnect()
-    diagnose()         what this JMP offers (Python, jmp module, JSL bridge), for bug reports
+    diagnose()         what this JMP offers (Python, jmp module, JSL bridge, report templates), for bug reports
 """
 
 from __future__ import annotations
@@ -264,6 +264,10 @@ def diagnose() -> str:
             lines.append(f"JSL bridge: {exc.code}: {exc.message}")
         except Exception:  # noqa: BLE001
             lines.append("JSL bridge failed:\n" + traceback.format_exc(limit=3))
+        try:
+            lines.extend(_S.backend.diagnose_reports())
+        except Exception:  # noqa: BLE001
+            lines.append("reports check failed:\n" + traceback.format_exc(limit=3))
     lines.append(f"Connection: {status_text()}")
     last = _S.last_timer
     ago = f"{time.monotonic() - last:.1f}s ago" if last else "never"

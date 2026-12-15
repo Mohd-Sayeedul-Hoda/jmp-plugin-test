@@ -1,8 +1,9 @@
 // Tymeline for JMP: chat with a Tymeline agent about the open data table.
 //
 // Opened from Add-Ins > Tymeline > Open Tymeline Agent, or by opening this file in
-// JMP and running it (Edit > Run Script). Row values never leave this computer: the
-// agent sees column names, types and missing counts only.
+// JMP and running it (Edit > Run Script). The agent sees column names, types and
+// missing counts, summary statistics it asks for, and the table itself only through
+// export. It opens charts by sending a description; the add-in writes the JSL.
 //
 // The work happens in Python (python/jmp_agent, see jmp_entry.py). This window only
 // shows the chat and runs a timer that lets queued JMP work run on JMP's main thread.

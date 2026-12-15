@@ -234,7 +234,10 @@ def test_window_flow(monkeypatch, tmp_path):
         assert "Agent: Runs has 5 rows" in text
         # Every JMP call ran on this (the "main") thread, through pump.
         assert fake.threads == {threading.get_ident()}
-        assert "JSL bridge OK" in jmp_entry.diagnose()
+        diag = jmp_entry.diagnose()
+        assert "JSL bridge OK" in diag
+        assert "graph_builder scatter + title: ok" in diag and "distribution: ok" in diag
+        assert "sort (Replace Table, by helper column): ok" in diag
     finally:
         jmp_entry.disconnect()
         backend.server.shutdown()
@@ -395,3 +398,13 @@ def test_open_report_jsl_failure_is_reported():
         CommandService(JmpBackend(Direct(), fake)).handle("open_report", {
             "schema": "jmp_report_v1", "report": "distribution", "columns": ["Lot"]})
     assert err.value.code == "jsl_failed" and "fake write failure" in err.value.message
+
+
+def test_diagnose_reports_never_touches_the_users_table():
+    fake = FakeJmp(runs_table())
+    lines = JmpBackend(Direct(), fake).diagnose_reports()
+    assert not any("FAILED" in x for x in lines), lines
+    assert "Subset( All Rows" in fake.writes[0]
+    for script in fake.writes[1:]:
+        assert 'Data Table( "Runs" )' not in script and "Current Data Table()" not in script
+    assert 'Close( Data Table( "ok" ), No Save )' in fake.writes[-1]

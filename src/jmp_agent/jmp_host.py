@@ -178,6 +178,68 @@ class JmpBackend:
             return {"drawn": True, "window_title": title, "table": t["name"]}
         return self._main.call(run)
 
+    def diagnose_reports(self) -> list[str]:
+        """Try each report template and the exact-sort JSL on a throwaway copy of the table.
+
+        For Diagnostics: tells which of the unverified JSL forms this JMP accepts. The
+        person's own table is never touched; the copy is closed without saving.
+        """
+        return self._main.call(self._diagnose_reports)
+
+    def _diagnose_reports(self) -> list[str]:
+        try:
+            t = self._read(None, value_columns=())
+        except AgentError as exc:
+            return [f"reports: skipped ({exc.message})"]
+        numeric = [c.name for c in t.columns if c.data_type == NUMERIC]
+        try:
+            copy = self._jsl(
+                "tymCp = Current Data Table() << Subset( All Rows, Selected Columns Only( 0 ), Invisible );\n"
+                'tymCp << Set Name( "_tym_diagnostics_" );\n'
+                "tymResult = tymCp << Get Name;"
+            ).strip()
+        except AgentError as exc:
+            return [f"reports: could not make a throwaway copy of the table: {exc.message}"]
+        out = [f"reports (on an invisible copy, {copy!r}):"]
+        checks: list[tuple[str, dict[str, Any], str]] = []
+        if len(numeric) >= 2:
+            checks.append(("graph_builder scatter + title", {"report": "graph_builder", "chart": "scatter",
+                           "x": numeric[0], "y": numeric[1], "title": "Tymeline check"}, "tymGb"))
+            checks.append(("graph_builder line_fit", {"report": "graph_builder", "chart": "line_fit",
+                           "x": numeric[0], "y": numeric[1]}, "tymGb"))
+        if numeric:
+            checks.append(("graph_builder histogram", {"report": "graph_builder", "chart": "histogram", "x": numeric[0]}, "tymGb"))
+        if t.columns:
+            first = t.columns[0].name
+            checks.append(("graph_builder bar (counts)", {"report": "graph_builder", "chart": "bar", "x": first}, "tymGb"))
+            checks.append(("distribution", {"report": "distribution", "columns": [first], "title": "Tymeline check"}, "tymR"))
+        for label, fields, var in checks:
+            try:
+                spec = reports.validate({"schema": reports.REPORT_SCHEMA, **fields}, t)
+                script = reports.build_jsl(spec, copy) + f"Try( (({var} << Report) << Top Parent) << Close Window );\n"
+                title = self._jsl(script).strip()
+                out.append(f"  {label}: ok (window title {title!r})")
+            except AgentError as exc:
+                out.append(f"  {label}: FAILED {exc.code}: {exc.message}")
+        try:
+            ref = f"Data Table( {jsl_str(copy)} )"
+            self._jsl(
+                f"tymDt = {ref};\ntymN = N Rows( tymDt );\n"
+                f"tymDt << New Column( {jsl_str(SORT_KEY_COL)}, Numeric, \"Continuous\", Formula( -Row() ) );\n"
+                f"tymDt << Run Formulas;\nColumn( tymDt, {jsl_str(SORT_KEY_COL)} ) << Delete Formula;\n"
+                f"tymDt << Sort( By( Column( tymDt, {jsl_str(SORT_KEY_COL)} ) ), Order( Ascending ), Replace Table );\n"
+                f"tymDt << Delete Columns( {jsl_str(SORT_KEY_COL)} );\n"
+                'tymResult = If( N Rows( tymDt ) == tymN, "ok", "row count changed" );'
+            )
+            out.append("  sort (Replace Table, by helper column): ok")
+        except AgentError as exc:
+            out.append(f"  sort (Replace Table, by helper column): FAILED {exc.code}: {exc.message}")
+        try:
+            self._jsl(f'Close( Data Table( {jsl_str(copy)} ), No Save );\ntymResult = "ok";')
+        except AgentError as exc:
+            out.append(f"  closing the copy failed: {exc.message}")
+        return out
+
     # ── reading ───────────────────────────────────────────────────────────
 
     def _read(self, name: str | None, value_columns: tuple[str, ...] | None) -> Table:

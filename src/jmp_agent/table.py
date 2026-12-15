@@ -96,7 +96,7 @@ class Table:
         return f"{wanted} {n}"
 
     def snapshot(self, only: list[str] | None = None) -> dict[str, Any]:
-        """Metadata only. Row values never leave the workstation through this."""
+        """Metadata only: no row values."""
         cols = self.columns if not only else [self.column(n) for n in only]
         return {
             "table": self.name,

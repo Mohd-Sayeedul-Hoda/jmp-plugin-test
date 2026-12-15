@@ -8,7 +8,7 @@ see README.md, "Refreshing the manifest fixture".
 import json
 from pathlib import Path
 
-from jmp_agent import ops
+from jmp_agent import ops, reports, stats
 from jmp_agent.backend import MemoryBackend
 from jmp_agent.protocol import COMMANDS, OPS_SCHEMA, PROTOCOL_VERSION
 from jmp_agent.service import CommandService
@@ -58,6 +58,8 @@ def test_replies_carry_the_advertised_fields():
         "extract": {},
         "apply_plan": {"schema": OPS_SCHEMA, "ops": [{"op": "create_order"}]},
         "export": {"format": "csv"},
+        "summarize": {"columns": ["Temperature"]},
+        "open_report": {"schema": reports.REPORT_SCHEMA, "report": "graph_builder", "chart": "histogram", "x": "Temperature"},
     }
     for name, payload in payloads.items():
         reply = svc.handle(name, payload)
@@ -68,4 +70,56 @@ def test_replies_carry_the_advertised_fields():
 
 def test_apply_plan_needs_a_lease_and_reads_do_not():
     lease = {c["name"]: c["requires_lease"] for c in MANIFEST["capabilities"]}
-    assert lease == {"get_status": False, "extract": False, "apply_plan": True, "export": False}
+    assert lease == {"get_status": False, "extract": False, "apply_plan": True, "export": False,
+                     "summarize": False, "open_report": False}
+
+
+def test_vocabulary_lists_the_new_enums():
+    vocab = MANIFEST["vocabulary"]
+    assert vocab["modeling_types"] == list(ops.MODELING_TYPES)
+    assert vocab["sort_orders"] == list(ops.SORT_ORDERS)
+
+
+REPORT_VOCAB = MANIFEST["report_vocabulary"]
+
+
+def test_report_vocabulary_matches():
+    assert REPORT_VOCAB["schema"] == reports.REPORT_SCHEMA
+    assert REPORT_VOCAB["reports"] == list(reports.REPORTS)
+    assert REPORT_VOCAB["charts"] == list(reports.CHARTS)
+    assert REPORT_VOCAB["summaries"] == list(reports.SUMMARIES)
+    assert set(REPORT_VOCAB["chart_types"]) == set(reports.CHARTS)
+    assert set(REPORT_VOCAB["common_params"]) == set(reports.COMMON_FIELDS)
+    for name, text in REPORT_VOCAB["common_params"].items():
+        assert ("required" in text) == reports.COMMON_FIELDS[name], name
+    assert set(REPORT_VOCAB["report_params"]) == set(reports.REPORT_FIELDS)
+    for report, fields in REPORT_VOCAB["report_params"].items():
+        assert set(fields) == set(reports.REPORT_FIELDS[report]), report
+        for name, text in fields.items():
+            assert (", required" in text.split(":")[0]) == reports.REPORT_FIELDS[report][name], f"{report}.{name}"
+
+
+def test_open_report_input_schema_covers_every_field():
+    by_name = {c["name"]: c for c in MANIFEST["capabilities"]}
+    props = set(by_name["open_report"]["input_schema"]["properties"])
+    every = set(reports.COMMON_FIELDS)
+    for fields in reports.REPORT_FIELDS.values():
+        every |= set(fields)
+    assert props == every
+    assert by_name["open_report"]["input_schema"]["properties"]["chart"]["enum"] == list(reports.CHARTS)
+
+
+def test_summarize_input_schema_matches():
+    by_name = {c["name"]: c for c in MANIFEST["capabilities"]}
+    schema = by_name["summarize"]["input_schema"]
+    assert set(schema["properties"]) == set(stats.SUMMARIZE_FIELDS)
+    assert set(schema["required"]) == {k for k, req in stats.SUMMARIZE_FIELDS.items() if req}
+    assert schema["properties"]["columns"]["maxItems"] == stats.MAX_COLUMNS
+    assert schema["properties"]["max_groups"]["maximum"] == stats.MAX_GROUPS_LIMIT
+
+
+def test_published_report_examples_validate():
+    t = Table.from_csv_text("Lot,Temperature,Yield\nA,1,2\nB,3,4\n", name="Runs")
+    for example in REPORT_VOCAB["examples"]:
+        spec = reports.validate(example, t)
+        reports.build_jsl(spec, "Runs")

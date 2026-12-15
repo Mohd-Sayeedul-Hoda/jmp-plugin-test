@@ -150,6 +150,10 @@
                     "to_numeric",
                     "create_order",
                     "fill_missing",
+                    "rename_column",
+                    "delete_column",
+                    "set_modeling_type",
+                    "sort_table",
                     "run_jsl"
                   ],
                   "type": "string"
@@ -218,6 +222,13 @@
           "ok": {
             "type": "boolean"
           },
+          "results": {
+            "description": "one result object per op, e.g. {op, column, changed}",
+            "items": {
+              "type": "object"
+            },
+            "type": "array"
+          },
           "selected_columns": {
             "items": {
               "type": "string"
@@ -273,10 +284,299 @@
         "type": "object"
       },
       "requires_lease": false
+    },
+    {
+      "input_schema": {
+        "properties": {
+          "columns": {
+            "description": "Numeric or Character columns",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "type": "array"
+          },
+          "group_by": {
+            "description": "must not overlap columns; a missing key is its own group (null, sorted last)",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 2,
+            "type": "array"
+          },
+          "max_groups": {
+            "default": 50,
+            "description": "more groups: the first max_groups in key order, truncated true",
+            "maximum": 200,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "table": {
+            "description": "defaults to the current table",
+            "type": "string"
+          }
+        },
+        "required": [
+          "columns"
+        ],
+        "type": "object"
+      },
+      "name": "summarize",
+      "output_schema": {
+        "properties": {
+          "group_by": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "groups": {
+            "items": {
+              "properties": {
+                "columns": {
+                  "description": "column name -\u003e statistics, with type Numeric or Character",
+                  "type": "object"
+                },
+                "key": {
+                  "description": "group column -\u003e value; {} without group_by",
+                  "type": "object"
+                },
+                "n_rows": {
+                  "type": "integer"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "n_groups_total": {
+            "type": "integer"
+          },
+          "n_rows": {
+            "type": "integer"
+          },
+          "table": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "type": "object"
+      },
+      "requires_lease": false
+    },
+    {
+      "input_schema": {
+        "properties": {
+          "by": {
+            "type": "string"
+          },
+          "chart": {
+            "description": "graph_builder only, required there",
+            "enum": [
+              "scatter",
+              "line",
+              "bar",
+              "box",
+              "histogram",
+              "smoother",
+              "line_fit"
+            ],
+            "type": "string"
+          },
+          "color": {
+            "type": "string"
+          },
+          "columns": {
+            "description": "distribution only, required there",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "minItems": 1,
+            "type": "array"
+          },
+          "group_x": {
+            "type": "string"
+          },
+          "group_y": {
+            "type": "string"
+          },
+          "overlay": {
+            "type": "string"
+          },
+          "report": {
+            "enum": [
+              "graph_builder",
+              "distribution"
+            ],
+            "type": "string"
+          },
+          "schema": {
+            "const": "jmp_report_v1",
+            "type": "string"
+          },
+          "stack": {
+            "type": "boolean"
+          },
+          "summary": {
+            "enum": [
+              "mean",
+              "sum",
+              "n",
+              "median"
+            ],
+            "type": "string"
+          },
+          "table": {
+            "description": "defaults to the current table",
+            "type": "string"
+          },
+          "title": {
+            "maxLength": 200,
+            "type": "string"
+          },
+          "wrap": {
+            "type": "string"
+          },
+          "x": {
+            "description": "graph_builder only, required there",
+            "type": "string"
+          },
+          "y": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema",
+          "report"
+        ],
+        "type": "object"
+      },
+      "name": "open_report",
+      "output_schema": {
+        "properties": {
+          "drawn": {
+            "description": "false for a dry run (no JMP): the reply then carries jsl",
+            "type": "boolean"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "report": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          },
+          "window_title": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "requires_lease": false
     }
   ],
   "platform": "JMPDesktop",
   "protocol_version": "agent_ws_v1",
+  "report_vocabulary": {
+    "chart_types": {
+      "bar": {
+        "x": "any (Nominal or Ordinal recommended)",
+        "y": "Numeric, optional"
+      },
+      "box": {
+        "x": "any (categorical recommended)",
+        "y": "Numeric"
+      },
+      "histogram": {
+        "x": "Numeric",
+        "y": "none"
+      },
+      "line": {
+        "x": "any (usually Numeric or Ordinal: time, sequence)",
+        "y": "Numeric"
+      },
+      "line_fit": {
+        "x": "Numeric",
+        "y": "Numeric"
+      },
+      "scatter": {
+        "x": "Numeric",
+        "y": "Numeric"
+      },
+      "smoother": {
+        "x": "Numeric",
+        "y": "Numeric"
+      }
+    },
+    "charts": [
+      "scatter",
+      "line",
+      "bar",
+      "box",
+      "histogram",
+      "smoother",
+      "line_fit"
+    ],
+    "common_params": {
+      "report": "graph_builder | distribution, required",
+      "schema": "jmp_report_v1, required",
+      "table": "string, optional: defaults to the current data table",
+      "title": "string, optional: window and report title, at most 200 characters"
+    },
+    "examples": [
+      {
+        "chart": "scatter",
+        "color": "Lot",
+        "report": "graph_builder",
+        "schema": "jmp_report_v1",
+        "title": "Yield vs Temperature by Lot",
+        "x": "Temperature",
+        "y": "Yield"
+      },
+      {
+        "columns": [
+          "Yield",
+          "Lot"
+        ],
+        "report": "distribution",
+        "schema": "jmp_report_v1"
+      }
+    ],
+    "report_params": {
+      "distribution": {
+        "by": "column name, optional: one Distribution per level",
+        "columns": "column names, required: 1 to 20. Numeric columns get histogram, box plot, quantiles and moments; Character columns get frequencies.",
+        "stack": "boolean, default false: horizontal layout"
+      },
+      "graph_builder": {
+        "chart": "scatter | line | bar | box | histogram | smoother | line_fit, required",
+        "color": "column name, optional: colour and legend by this column",
+        "group_x": "column name, optional: panels side by side",
+        "group_y": "column name, optional: panels stacked",
+        "overlay": "column name, optional: one series per level",
+        "summary": "mean | sum | n | median, bar only: default mean when y is given; ignored (counts) without y",
+        "wrap": "column name, optional: wrapped grid of panels; not together with group_x",
+        "x": "column name, required",
+        "y": "column name: needed by scatter, line, box, smoother, line_fit; optional for bar (no y = counts); not allowed for histogram"
+      }
+    },
+    "reports": [
+      "graph_builder",
+      "distribution"
+    ],
+    "schema": "jmp_report_v1",
+    "summaries": [
+      "mean",
+      "sum",
+      "n",
+      "median"
+    ]
+  },
   "vocabulary": {
     "default_order_col": "_OrigOrder_",
     "example": {
@@ -308,9 +608,17 @@
       "forward",
       "nearest"
     ],
+    "modeling_types": [
+      "Continuous",
+      "Ordinal",
+      "Nominal"
+    ],
     "op_params": {
       "create_order": {
         "order_col_name": "string, default _OrigOrder_: name of the new row-order column"
+      },
+      "delete_column": {
+        "column": "string, required: the column to remove. Numeric or Character columns only, and never the last column."
       },
       "fill_missing": {
         "column": "string, required: the one column to fill",
@@ -318,8 +626,19 @@
         "group_by": "string[], optional: fill only within rows sharing these column values",
         "order_by": "string, optional: column that defines row order before filling, e.g. _OrigOrder_"
       },
+      "rename_column": {
+        "column": "string, required: the column to rename",
+        "new_name": "string, required: the new name; trimmed, non-empty, at most 255 characters, not the name of another column (exact, case-sensitive). The same name is a no-op (changed false). Later ops in the plan use the new name."
+      },
       "run_jsl": {
         "script": "string, required: JSL run against the current data table. Last resort: prefer a named op."
+      },
+      "set_modeling_type": {
+        "column": "string, required: the column",
+        "modeling_type": "Continuous | Ordinal | Nominal, required. A Character column takes only Nominal or Ordinal (convert with to_numeric first). The same type is a no-op (changed false)."
+      },
+      "sort_table": {
+        "by": "[{column, order}], required: 1 to 5 sort keys, order ascending (default) | descending. Sorts all rows, stable (ties keep their order). Missing values sort last in both directions. Numeric compares as numbers, Character by string order (case-sensitive); other data types are refused."
       },
       "to_numeric": {
         "allow_int": "0 or 1, default 0: 1 keeps integer-valued results as integers",
@@ -332,6 +651,10 @@
       "to_numeric",
       "create_order",
       "fill_missing",
+      "rename_column",
+      "delete_column",
+      "set_modeling_type",
+      "sort_table",
       "run_jsl"
     ],
     "schema": "jmp_ops_v1",
@@ -356,6 +679,10 @@
         "Temperature"
       ],
       "table": "Runs"
-    }
+    },
+    "sort_orders": [
+      "ascending",
+      "descending"
+    ]
   }
 }

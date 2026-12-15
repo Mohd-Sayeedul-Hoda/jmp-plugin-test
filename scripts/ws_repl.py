@@ -302,6 +302,11 @@ MAX_TOOL_STEPS = 12
 LLM_TIMEOUT_S = 300.0
 
 
+def _mask(value: str) -> str:
+    """Enough of a credential to recognise it, never the whole thing."""
+    return f"{value[:6]}...{value[-3:]} ({len(value)} chars)" if len(value) > 12 else f"({len(value)} chars)"
+
+
 class Agent:
     """OpenAI-compatible chat loop. One turn at a time; history kept until `clear`."""
 
@@ -620,9 +625,25 @@ def main() -> int:
     args = ap.parse_args()
 
     gw = Gateway(args.host, args.port, args.secret)
-    api_key = os.environ.get("LLM_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
-    mid, msec = os.environ.get("MODAL_PROXY_TOKEN_ID", ""), os.environ.get("MODAL_PROXY_TOKEN_SECRET", "")
+    def env(name: str) -> str:
+        return os.environ.get(name, "").strip().strip('"').strip("'").strip()
+
+    mid, msec = env("MODAL_PROXY_TOKEN_ID"), env("MODAL_PROXY_TOKEN_SECRET")
     modal = (mid, msec) if mid and msec else None
+    # Modal proxy tokens win over a stray OPENAI_API_KEY; LLM_API_KEY is an explicit choice.
+    api_key = env("LLM_API_KEY") or ("" if modal else env("OPENAI_API_KEY"))
+    if not args.no_llm:
+        if modal and mid.startswith("ws-") and msec.startswith("wk-"):
+            print("Note: MODAL_PROXY_TOKEN_ID and MODAL_PROXY_TOKEN_SECRET look swapped; using them the right way round.")
+            modal = mid, msec = msec, mid
+        if modal and not (mid.startswith("wk-") and msec.startswith("ws-")):
+            print("Warning: MODAL_PROXY_TOKEN_ID should start with wk- and MODAL_PROXY_TOKEN_SECRET with ws-.")
+        if api_key:
+            src = "LLM_API_KEY" if env("LLM_API_KEY") else "OPENAI_API_KEY"
+            print(f"Model login: {src} ({_mask(api_key)}) as Authorization: Bearer.")
+        elif modal:
+            how = "Modal-Key/Modal-Secret headers" if os.environ.get("MODAL_AUTH_HEADERS") == "1" else "Authorization: Bearer <id>.<secret>"
+            print(f"Model login: Modal proxy token {_mask(mid)} / {_mask(msec)} as {how}.")
     if args.no_llm:
         print("LLM off (--no-llm): answer JMP chat with `reply <text>`.")
     elif not (api_key or modal):

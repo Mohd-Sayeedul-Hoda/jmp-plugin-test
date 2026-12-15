@@ -142,7 +142,7 @@ class Gateway:
 
     async def _serve(self) -> None:
         try:
-            async with serve(self._handler, self.host, self.port, max_size=MAX_MESSAGE_BYTES, ping_interval=20, ping_timeout=20):
+            async with serve(self._handler, self.host, self.port, max_size=MAX_MESSAGE_BYTES, ping_interval=None):  # the add-in answers pings only when JMP polls it
                 self._started.set()
                 await asyncio.Future()
         except OSError as exc:

@@ -43,6 +43,10 @@ _LOG = logging.getLogger("jmp_agent.entry")
 
 # connect() polls this long itself, so connecting works even if the timer does not.
 _CONNECT_WAIT_SECONDS = 2.0
+# Without a running timer, ask() serves the agent's turn itself, up to this long.
+_ASK_WAIT_SECONDS = 180.0
+# The timer counts as running if it ticked this recently.
+_TIMER_ALIVE_SECONDS = 2.0
 
 
 class _State:
@@ -55,6 +59,9 @@ class _State:
         self.lines: "queue.Queue[str]" = queue.Queue()
         self.request_id = ""
         self.pumps = 0
+        self.timer_pumps = 0
+        self.last_timer = 0.0
+        self.replied = ""
 
 
 _S = _State()
@@ -131,7 +138,31 @@ def ask(prompt: str) -> str:
         return f"Tymeline: {exc}"
     except Exception as exc:  # noqa: BLE001
         return f"Tymeline: could not send: {exc}"
+    if not timer_alive():
+        _serve_turn(client, _S.request_id)
     return ""
+
+
+def timer_alive() -> bool:
+    return _S.last_timer > 0 and time.monotonic() - _S.last_timer < _TIMER_ALIVE_SECONDS
+
+
+def _serve_turn(client: PolledWsClient, request_id: str) -> None:
+    """The window's timer is not running: poll here until the agent replies.
+
+    JMP is busy meanwhile, and the chat shows the turn when it ends.
+    """
+    _LOG.info("timer not running; serving the agent turn inside ask()")
+    deadline = time.monotonic() + _ASK_WAIT_SECONDS
+    while _S.replied != request_id and time.monotonic() < deadline:
+        if client.state != CONNECTED:
+            _S.lines.put("Tymeline: the connection dropped during the agent's turn.")
+            return
+        _S.main.pump()
+        client.poll()
+        time.sleep(0.02)
+    if _S.replied != request_id:
+        _S.lines.put("Tymeline: no reply from the agent yet. Click Send again, or check the agent.")
 
 
 def cancel() -> str:
@@ -144,8 +175,11 @@ def cancel() -> str:
     return ""
 
 
-def pump() -> str:
+def pump(from_timer: bool = False) -> str:
     _S.pumps += 1
+    if from_timer:
+        _S.timer_pumps += 1
+        _S.last_timer = time.monotonic()
     try:
         _S.main.pump()
     except Exception:  # noqa: BLE001 - a failing job reports through its own reply
@@ -231,9 +265,10 @@ def diagnose() -> str:
         except Exception:  # noqa: BLE001
             lines.append("JSL bridge failed:\n" + traceback.format_exc(limit=3))
     lines.append(f"Connection: {status_text()}")
-    last = _S.main.last_pump
+    last = _S.last_timer
     ago = f"{time.monotonic() - last:.1f}s ago" if last else "never"
-    lines.append(f"Timer: pump() ran {_S.pumps} times, last {ago}" + ("" if _S.pumps else " (the window's timer is not running)"))
+    state = "running" if timer_alive() else "NOT running (Send waits for the agent instead)"
+    lines.append(f"Timer: {state}; ticked {_S.timer_pumps} times, last {ago}; pump() calls in all: {_S.pumps}")
     return "\n".join(lines)
 
 
@@ -243,6 +278,7 @@ def _on_event(event: str, payload: dict[str, Any]) -> None:
         if message:
             _S.lines.put(f"   ... {message}")
     elif event == EVENT_AGENT_REPLY:
+        _S.replied = str(payload.get("request_id") or "")
         if payload.get("ok"):
             _S.lines.put(f"Agent: {message or 'Done.'}")
         else:

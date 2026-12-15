@@ -99,9 +99,9 @@ tymSetup = tymeline_entry.setup(tymHome)
 );
 
 // One tick: socket work, the agent's commands, new chat lines, status. The buttons call it too.
-::tymTick = Function( {},
+::tymTick = Function( {fromTimer = 0},
 	Try(
-		Python Submit( "tymOut = tymeline_entry.pump()\!ntymState = tymeline_entry.status_text()" );
+		Python Submit( Eval Insert( "tymOut = tymeline_entry.pump(^fromTimer^ == 1)\!ntymState = tymeline_entry.status_text()" ) );
 		::tymAppend( Python Get( tymOut ) );
 		::tymStatus << Set Text( Python Get( tymState ) );
 	,
@@ -113,7 +113,7 @@ tymSetup = tymeline_entry.setup(tymHome)
 // stored expression that reschedules itself, the pattern JMP's Scripting Guide shows.
 ::tymTimer = Expr(
 	If( ::tymRunning == 1,
-		::tymTick();
+		::tymTick( 1 );
 		Schedule( 0.25, ::tymTimer );
 	)
 );

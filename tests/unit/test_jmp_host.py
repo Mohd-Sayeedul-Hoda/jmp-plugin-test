@@ -225,9 +225,10 @@ def test_window_flow(monkeypatch, tmp_path):
         hello = backend.hello["payload"]
         assert hello["cad_kind"] == "jmp" and hello["jmp_version"] == "19.0-fake" and hello["document"] == "Runs.jmp"
 
+        # No timer has ticked, so ask() serves the agent's turn itself before returning.
+        assert not jmp_entry.timer_alive()
         assert jmp_entry.ask("how big is the table?") == ""
-        while "Agent:" not in "\n".join(lines) and time.time() < deadline:
-            lines.append(jmp_entry.pump())
+        lines.append(jmp_entry.pump())
         text = "\n".join(lines)
         assert "   ... Reading table" in text
         assert "Agent: Runs has 5 rows" in text

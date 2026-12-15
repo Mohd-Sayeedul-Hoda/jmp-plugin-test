@@ -20,6 +20,7 @@ CHARACTER = "Character"
 CONTINUOUS = "Continuous"
 NOMINAL = "Nominal"
 ORDINAL = "Ordinal"
+MODELING_TYPES = (CONTINUOUS, ORDINAL, NOMINAL)
 
 
 def is_missing(value: Any) -> bool:
@@ -55,6 +56,11 @@ class Table:
     columns: list[Column] = field(default_factory=list)
     selected_columns: list[str] = field(default_factory=list)
     document: str = ""
+    # Set by ops so JmpBackend can turn the in-memory result into JMP writes:
+    # renames in plan order as (old, new); row_order[i] = the original row index now
+    # at position i after a sort (None = rows never moved).
+    renames: list[tuple[str, str]] = field(default_factory=list)
+    row_order: list[int] | None = None
 
     @property
     def n_rows(self) -> int:
@@ -73,6 +79,9 @@ class Table:
         if self.columns and len(col.values) != self.n_rows:
             raise ValueError(f"column {col.name} has {len(col.values)} rows, table has {self.n_rows}")
         self.columns.append(col)
+
+    def remove_column(self, name: str) -> None:
+        self.columns = [c for c in self.columns if c.name != name]
 
     def unique_name(self, wanted: str) -> str:
         """JMP-style: a clash gets ' 2', ' 3', ..."""

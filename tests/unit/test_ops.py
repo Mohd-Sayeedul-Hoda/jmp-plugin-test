@@ -149,3 +149,154 @@ def test_run_jsl_needs_jmp():
     with pytest.raises(AgentError) as exc:
         ops.apply_plan(runs(), plan({"op": "run_jsl", "script": "Print(1);"}))
     assert exc.value.code == "not_supported"
+
+
+# ── rename_column, delete_column, set_modeling_type, sort_table ───────────────
+
+
+def test_rename_then_later_ops_use_the_new_name():
+    after, results = ops.apply_plan(runs(), plan(
+        {"op": "rename_column", "column": "Temperature", "new_name": "  Temp_C "},
+        {"op": "fill_missing", "column": "Temp_C", "group_by": ["Lot"], "order_by": "Seq"},
+    ))
+    assert results[0] == {"op": "rename_column", "column": "Temperature", "new_name": "Temp_C", "changed": True}
+    assert not after.has("Temperature") and after.column("Temp_C").n_missing() == 1
+    assert after.renames == [("Temperature", "Temp_C")]
+
+
+def test_rename_same_name_is_a_noop():
+    after, results = ops.apply_plan(runs(), plan({"op": "rename_column", "column": "Lot", "new_name": "Lot"}))
+    assert results[0]["changed"] is False and after.renames == []
+
+
+@pytest.mark.parametrize("new_name,match", [("Seq", "already exists"), ("x" * 256, "longer"), ("   ", "required")])
+def test_rename_rejects(new_name, match):
+    with pytest.raises(AgentError, match=match) as exc:
+        ops.apply_plan(runs(), plan({"op": "rename_column", "column": "Lot", "new_name": new_name}))
+    assert exc.value.code == "bad_request"
+
+
+def test_rename_is_case_sensitive():
+    after, _ = ops.apply_plan(runs(), plan({"op": "rename_column", "column": "Lot", "new_name": "seq"}))
+    assert after.has("seq") and after.has("Seq")
+
+
+def test_delete_column():
+    after, results = ops.apply_plan(runs(), plan({"op": "delete_column", "column": "Batch"}))
+    assert results == [{"op": "delete_column", "column": "Batch", "deleted": True}]
+    assert [c.name for c in after.columns] == ["Lot", "Seq", "Temperature"]
+
+
+def test_delete_last_column_and_other_types_refused():
+    one = Table.from_csv_text("a\n1\n", name="T")
+    with pytest.raises(AgentError, match="last column") as exc:
+        ops.apply_plan(one, plan({"op": "delete_column", "column": "a"}))
+    assert exc.value.code == "bad_request"
+    t = runs()
+    t.column("Batch").data_type = "Row State"
+    with pytest.raises(AgentError, match="Row State"):
+        ops.apply_plan(t, plan({"op": "delete_column", "column": "Batch"}))
+
+
+def test_delete_missing_column():
+    with pytest.raises(AgentError) as exc:
+        ops.apply_plan(runs(), plan({"op": "delete_column", "column": "Nope"}))
+    assert exc.value.code == "column_not_found"
+
+
+def test_set_modeling_type():
+    after, results = ops.apply_plan(runs(), plan(
+        {"op": "set_modeling_type", "column": "Seq", "modeling_type": "Ordinal"},
+        {"op": "set_modeling_type", "column": "Lot", "modeling_type": "Nominal"},
+    ))
+    assert results[0] == {"op": "set_modeling_type", "column": "Seq", "modeling_type": "Ordinal",
+                          "previous": "Continuous", "changed": True}
+    assert results[1]["changed"] is False
+    assert after.column("Seq").modeling_type == ORDINAL
+
+
+def test_set_modeling_type_character_cannot_be_continuous():
+    with pytest.raises(AgentError, match="to_numeric") as exc:
+        ops.apply_plan(runs(), plan({"op": "set_modeling_type", "column": "Lot", "modeling_type": "Continuous"}))
+    assert exc.value.code == "bad_request"
+
+
+def sort_tbl():
+    # row: 0    1    2    3    4    5    6
+    return Table.from_csv_text("k,n,s\n" "b,3,x\n" "a,,y\n" "b,1,z\n" ",2,w\n" "a,1,v\n" "b,,u\n" "a,3,t\n", name="S")
+
+
+def test_sort_ascending_is_stable_and_missing_last():
+    after, results = ops.apply_plan(sort_tbl(), plan({"op": "sort_table", "by": [{"column": "k"}]}))
+    assert col(after, "s") == ["y", "v", "t", "x", "z", "u", "w"]
+    assert after.row_order == [1, 4, 6, 0, 2, 5, 3]
+    assert results[0] == {"op": "sort_table", "by": [{"column": "k", "order": "ascending"}], "rows": 7, "moved": 6}
+
+
+def test_sort_descending_missing_still_last_and_ties_keep_order():
+    after, _ = ops.apply_plan(sort_tbl(), plan({"op": "sort_table", "by": [{"column": "n", "order": "descending"}]}))
+    assert col(after, "n") == [3.0, 3.0, 2.0, 1.0, 1.0, None, None]
+    assert col(after, "s") == ["x", "t", "w", "z", "v", "y", "u"]
+
+
+def test_sort_multi_key():
+    after, _ = ops.apply_plan(sort_tbl(), plan({"op": "sort_table", "by": [
+        {"column": "k", "order": "ascending"}, {"column": "n", "order": "descending"}]}))
+    assert col(after, "s") == ["t", "v", "y", "x", "z", "u", "w"]
+
+
+def test_sort_numeric_compares_numbers_and_character_is_case_sensitive():
+    t = Table.from_csv_text("n,c\n10,b\n9,B\n100,a\n", name="T")
+    after, _ = ops.apply_plan(t, plan({"op": "sort_table", "by": [{"column": "n"}]}))
+    assert col(after, "n") == [9.0, 10.0, 100.0]
+    after, _ = ops.apply_plan(t, plan({"op": "sort_table", "by": [{"column": "c"}]}))
+    assert col(after, "c") == ["B", "a", "b"]
+
+
+def test_two_sorts_compose_row_order():
+    after, _ = ops.apply_plan(sort_tbl(), plan(
+        {"op": "sort_table", "by": [{"column": "k"}]},
+        {"op": "sort_table", "by": [{"column": "s"}]},
+    ))
+    assert col(after, "s") == ["t", "u", "v", "w", "x", "y", "z"]
+    original = sort_tbl().column("s").values
+    assert [original[r] for r in after.row_order] == col(after, "s")
+
+
+def test_sort_refuses_other_data_types():
+    t = sort_tbl()
+    t.column("k").data_type = "Expression"
+    with pytest.raises(AgentError, match="Expression") as exc:
+        ops.apply_plan(t, plan({"op": "sort_table", "by": [{"column": "k"}]}))
+    assert exc.value.code == "bad_request"
+
+
+def test_new_ops_are_atomic():
+    t = runs()
+    with pytest.raises(AgentError):
+        ops.apply_plan(t, plan(
+            {"op": "rename_column", "column": "Lot", "new_name": "L"},
+            {"op": "delete_column", "column": "Batch"},
+            {"op": "sort_table", "by": [{"column": "Seq"}]},
+            {"op": "fill_missing", "column": "Nope"},
+        ))
+    assert [c.name for c in t.columns] == ["Lot", "Seq", "Temperature", "Batch"]
+    assert col(t, "Seq") == [2.0, 1.0, 3.0, 4.0, 1.0, 2.0] and t.row_order is None and t.renames == []
+
+
+@pytest.mark.parametrize("bad,match", [
+    (plan({"op": "rename_column", "column": "a"}), "new_name is required"),
+    (plan({"op": "set_modeling_type", "column": "a", "modeling_type": "continuous"}), "modeling_type must be"),
+    (plan({"op": "sort_table", "by": []}), "by is required"),
+    (plan({"op": "sort_table", "by": "Lot"}), "by is required"),
+    (plan({"op": "sort_table", "by": ["Lot"]}), "must be an object"),
+    (plan({"op": "sort_table", "by": [{"column": "a", "order": "up"}]}), "order must be"),
+    (plan({"op": "sort_table", "by": [{"col": "a"}]}), "unknown field"),
+    (plan({"op": "sort_table", "by": [{"order": "ascending"}]}), "column is required"),
+    (plan({"op": "sort_table", "by": [{"column": c} for c in "abcdef"]}), "at most 5"),
+    (plan({"op": "delete_column", "column": 3}), "column is required"),
+])
+def test_validate_rejects_new_ops(bad, match):
+    with pytest.raises(AgentError, match=match) as exc:
+        ops.validate_plan(bad)
+    assert exc.value.code == "bad_request"

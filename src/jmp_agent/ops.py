@@ -27,7 +27,28 @@ Semantics (the manifest names directions; this file is where they are defined):
   result says why. allow_int=1 keeps the column Ordinal when every value is a whole
   number (JMP's integer-like numeric).
 
-- run_jsl(script): handed to the backend; only JmpBackend can run it.
+- rename_column(column, new_name): new_name is stripped and must be non-empty,
+  at most 255 characters, and not the name of another column (exact,
+  case-sensitive). The same name as before is a no-op ({"changed": false}). Later
+  ops in the same plan refer to the column by its new name.
+
+- delete_column(column): removes the column. Only Numeric and Character columns
+  (other data types could not be restored if the plan is undone), and never the
+  last remaining column.
+
+- set_modeling_type(column, modeling_type): Continuous, Ordinal or Nominal. A
+  Character column takes only Nominal or Ordinal (convert with to_numeric first).
+  The same type as before is a no-op ({"changed": false}).
+
+- sort_table(by=[{"column", "order"}, ...]): 1 to 5 keys, order "ascending"
+  (default) or "descending". A stable sort of all rows: ties keep their order.
+  Missing values sort last in both directions (JMP's own Sort puts them first when
+  ascending, which is why JmpBackend does not let JMP choose the order). Numeric
+  columns compare as numbers, Character columns by plain string order
+  (case-sensitive). Sort keys of other data types are refused.
+
+- run_jsl(script): refused everywhere (JmpBackend says not_supported); kept in
+  OP_FIELDS because the manifest lists it.
 """
 
 from __future__ import annotations
@@ -35,10 +56,23 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from jmp_agent.protocol import BAD_REQUEST, COLUMN_NOT_FOUND, OPS_SCHEMA, AgentError
-from jmp_agent.table import CONTINUOUS, NUMERIC, ORDINAL, Column, Table, is_missing, parse_number
+from jmp_agent.table import (
+    CHARACTER,
+    CONTINUOUS,
+    MODELING_TYPES,
+    NUMERIC,
+    ORDINAL,
+    Column,
+    Table,
+    is_missing,
+    parse_number,
+)
 
 DEFAULT_ORDER_COL = "_OrigOrder_"
 DIRECTIONS = ("backward", "forward", "nearest")
+SORT_ORDERS = ("ascending", "descending")
+MAX_SORT_KEYS = 5
+MAX_NAME_LEN = 255
 
 # op -> {field: required}. Must match op_params in capabilities_jmp.go; a test
 # checks this against tests/fixtures/jmp_ops_v1.json exported from the server.
@@ -46,8 +80,15 @@ OP_FIELDS: dict[str, dict[str, bool]] = {
     "to_numeric": {"column": True, "sample_rate": False, "change_threshold": False, "allow_int": False},
     "create_order": {"order_col_name": False},
     "fill_missing": {"column": True, "direction": False, "group_by": False, "order_by": False},
+    "rename_column": {"column": True, "new_name": True},
+    "delete_column": {"column": True},
+    "set_modeling_type": {"column": True, "modeling_type": True},
+    "sort_table": {"by": True},
     "run_jsl": {"script": True},
 }
+
+# Required fields that are lists; every other required field is a non-empty string.
+_LIST_FIELDS = {("sort_table", "by")}
 
 JslRunner = Callable[[Table, str], dict[str, Any]]
 
@@ -69,7 +110,14 @@ def validate_plan(plan: Any) -> list[dict[str, Any]]:
         if name not in OP_FIELDS:
             raise AgentError(BAD_REQUEST, f"{where}: unknown op {name!r}; known: {', '.join(OP_FIELDS)}")
         for field_name, required in OP_FIELDS[name].items():
-            if required and (not isinstance(op.get(field_name), str) or not op[field_name].strip()):
+            if not required:
+                continue
+            value = op.get(field_name)
+            if (name, field_name) in _LIST_FIELDS:
+                ok = isinstance(value, list) and len(value) > 0
+            else:
+                ok = isinstance(value, str) and bool(value.strip())
+            if not ok:
                 raise AgentError(BAD_REQUEST, f"{where} {name}: {field_name} is required")
         unknown = set(op) - set(OP_FIELDS[name]) - {"op"}
         if unknown:
@@ -102,6 +150,14 @@ def _apply_one(t: Table, op: dict[str, Any], run_jsl: JslRunner | None) -> dict[
             t, op["column"],
             float(op.get("sample_rate", 1)), float(op.get("change_threshold", 1)), int(op.get("allow_int", 0)),
         )
+    if name == "rename_column":
+        return rename_column(t, op["column"], op["new_name"])
+    if name == "delete_column":
+        return delete_column(t, op["column"])
+    if name == "set_modeling_type":
+        return set_modeling_type(t, op["column"], op["modeling_type"])
+    if name == "sort_table":
+        return sort_table(t, op["by"])
     if run_jsl is None:
         raise AgentError("not_supported", "run_jsl needs JMP; this backend cannot run JSL")
     return run_jsl(t, op["script"])
@@ -176,6 +232,85 @@ def to_numeric(
     return {"op": "to_numeric", "column": column, "changed": True, "became_missing": lost}
 
 
+def rename_column(t: Table, column: str, new_name: str) -> dict[str, Any]:
+    col = _need(t, column)
+    new = new_name.strip()
+    if not new:
+        raise AgentError(BAD_REQUEST, "new_name is empty")
+    if len(new) > MAX_NAME_LEN:
+        raise AgentError(BAD_REQUEST, f"new_name is longer than {MAX_NAME_LEN} characters")
+    out = {"op": "rename_column", "column": column, "new_name": new, "changed": new != column}
+    if new == column:
+        return out
+    if t.has(new):
+        raise AgentError(BAD_REQUEST, f"a column named {new} already exists")
+    col.name = new
+    t.renames.append((column, new))
+    return out
+
+
+def delete_column(t: Table, column: str) -> dict[str, Any]:
+    col = _need(t, column)
+    if col.data_type not in (NUMERIC, CHARACTER):
+        raise AgentError(BAD_REQUEST, f"only Numeric or Character columns can be deleted; {column} is {col.data_type}")
+    if len(t.columns) == 1:
+        raise AgentError(BAD_REQUEST, f"{column} is the last column; a table needs at least one")
+    t.remove_column(column)
+    return {"op": "delete_column", "column": column, "deleted": True}
+
+
+def set_modeling_type(t: Table, column: str, modeling_type: str) -> dict[str, Any]:
+    col = _need(t, column)
+    if modeling_type not in MODELING_TYPES:
+        raise AgentError(BAD_REQUEST, f"modeling_type must be one of {', '.join(MODELING_TYPES)}")
+    if col.data_type == CHARACTER and modeling_type == CONTINUOUS:
+        raise AgentError(BAD_REQUEST, f"{column} is Character and cannot be Continuous; convert it with to_numeric first")
+    previous = col.modeling_type
+    col.modeling_type = modeling_type
+    return {
+        "op": "set_modeling_type", "column": column, "modeling_type": modeling_type,
+        "previous": previous, "changed": previous != modeling_type,
+    }
+
+
+def sort_table(t: Table, by: list[dict[str, Any]]) -> dict[str, Any]:
+    keys = []
+    for k in by:
+        col = _need(t, k["column"])
+        if col.data_type not in (NUMERIC, CHARACTER):
+            raise AgentError(BAD_REQUEST, f"cannot sort by {col.name}: it is {col.data_type}, not Numeric or Character")
+        keys.append((col, k.get("order") or "ascending"))
+    perm = sort_permutation(t.n_rows, [(c.values, c.data_type, order) for c, order in keys])
+    for c in t.columns:
+        c.values = [c.values[r] for r in perm]
+    base = t.row_order if t.row_order is not None else list(range(t.n_rows))
+    t.row_order = [base[r] for r in perm]
+    return {
+        "op": "sort_table",
+        "by": [{"column": c.name, "order": order} for c, order in keys],
+        "rows": t.n_rows,
+        "moved": sum(1 for i, r in enumerate(perm) if i != r),
+    }
+
+
+def sort_permutation(n_rows: int, keys: list[tuple[list[Any], str, str]]) -> list[int]:
+    """Row indices in sorted order. keys = [(values, data_type, order), ...].
+
+    Stable; missing values last for either order. Sorts by the last key first, so
+    each earlier key's stable pass keeps the later keys' order among its ties.
+    """
+    rows = list(range(n_rows))
+    for values, data_type, order in reversed(keys):
+        present = [r for r in rows if not is_missing(values[r])]
+        missing = [r for r in rows if is_missing(values[r])]
+        if data_type == NUMERIC:
+            present.sort(key=lambda r: float(values[r]), reverse=order == "descending")
+        else:
+            present.sort(key=lambda r: str(values[r]), reverse=order == "descending")
+        rows = present + missing
+    return rows
+
+
 def _donor(vals: list[Any], pos: int, direction: str) -> int | None:
     before = next((i for i in range(pos - 1, -1, -1) if not is_missing(vals[i])), None)
     if direction == "backward":
@@ -232,3 +367,21 @@ def _check_types(where: str, name: str, op: dict[str, Any]) -> None:
     elif name == "create_order":
         if "order_col_name" in op and not isinstance(op["order_col_name"], str):
             raise AgentError(BAD_REQUEST, f"{where} create_order: order_col_name must be a string")
+    elif name == "set_modeling_type":
+        if op["modeling_type"] not in MODELING_TYPES:
+            raise AgentError(BAD_REQUEST, f"{where} set_modeling_type: modeling_type must be one of {', '.join(MODELING_TYPES)}")
+    elif name == "sort_table":
+        by = op["by"]
+        if len(by) > MAX_SORT_KEYS:
+            raise AgentError(BAD_REQUEST, f"{where} sort_table: at most {MAX_SORT_KEYS} sort keys")
+        for j, k in enumerate(by):
+            at = f"{where} sort_table: by[{j}]"
+            if not isinstance(k, dict):
+                raise AgentError(BAD_REQUEST, f'{at} must be an object like {{"column": "Lot", "order": "ascending"}}')
+            unknown = set(k) - {"column", "order"}
+            if unknown:
+                raise AgentError(BAD_REQUEST, f"{at}: unknown field(s) {', '.join(sorted(unknown))}")
+            if not isinstance(k.get("column"), str) or not k["column"].strip():
+                raise AgentError(BAD_REQUEST, f"{at}: column is required")
+            if "order" in k and k["order"] not in SORT_ORDERS:
+                raise AgentError(BAD_REQUEST, f"{at}: order must be one of {', '.join(SORT_ORDERS)}")

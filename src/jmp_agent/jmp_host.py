@@ -26,7 +26,6 @@ JMP offers, so a mismatch can be fixed from its output.
 
 from __future__ import annotations
 
-import math
 import os
 import queue
 import tempfile
@@ -36,6 +35,7 @@ import uuid
 from typing import Any, Callable
 
 from jmp_agent import ops
+from jmp_agent.jsl import jsl_number, jsl_str, table_ref
 from jmp_agent.protocol import INTERNAL, JSL_FAILED, NO_TABLE, NOT_SUPPORTED, AgentError
 from jmp_agent.table import CHARACTER, NUMERIC, Column, Table, is_missing
 
@@ -106,37 +106,11 @@ class Direct:
 # ── JSL text helpers ──────────────────────────────────────────────────────────
 
 
-def jsl_str(value: str) -> str:
-    """A JSL string literal. JSL escapes start with \\! ."""
-    out = (
-        str(value)
-        .replace("\\", "\\!\\")
-        .replace('"', '\\!"')
-        .replace("\r", "\\!r")
-        .replace("\n", "\\!n")
-        .replace("\t", "\\!t")
-    )
-    return f'"{out}"'
-
-
-def jsl_number(value: Any) -> str:
-    if is_missing(value):
-        return "."
-    f = float(value)
-    if math.isnan(f) or math.isinf(f):
-        return "."
-    return repr(f)
-
-
 def jsl_values(col: Column) -> str:
     """Set Values argument: a matrix for numeric, a list for character."""
     if col.data_type == NUMERIC:
         return "[" + ", ".join(jsl_number(v) for v in col.values) + "]"
     return "{" + ", ".join(jsl_str("" if is_missing(v) else str(v)) for v in col.values) + "}"
-
-
-def table_ref(name: str | None) -> str:
-    return f"Data Table( {jsl_str(name)} )" if name else "Current Data Table()"
 
 
 # Reads the table's structure. Fields are tab-separated, one record per line:
@@ -384,4 +358,4 @@ def _int(text: str) -> int:
         return 0
 
 
-__all__ = ["JmpBackend", "MainThread", "Direct", "jsl_str", "jsl_values"]
+__all__ = ["JmpBackend", "MainThread", "Direct", "jsl_number", "jsl_str", "jsl_values", "table_ref"]

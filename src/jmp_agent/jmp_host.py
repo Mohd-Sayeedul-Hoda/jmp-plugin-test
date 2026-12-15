@@ -182,7 +182,7 @@ class JmpBackend:
                 values = self._values(dt, c["name"], n_rows, c["data_type"])
             else:
                 values = [None] * n_rows  # not needed; never written back
-            columns.append(Column(c["name"], c["data_type"], c["modeling_type"], values))
+            columns.append(Column(c["name"], c["data_type"], c["modeling_type"], values, origin=c["name"]))
         t = Table(name=meta["name"], columns=columns, selected_columns=meta["selected"], document=meta["document"])
         return _MetaTable.wrap(t, meta)
 
@@ -240,13 +240,7 @@ class JmpBackend:
     # ── writing ───────────────────────────────────────────────────────────
 
     def _apply(self, plan: Any, plan_ops: list[dict[str, Any]], name: str | None) -> tuple[Table, list[dict[str, Any]]]:
-        needed: set[str] = set()
-        for op in plan_ops:
-            for key in ("column", "order_by"):
-                if isinstance(op.get(key), str):
-                    needed.add(op[key])
-            needed.update(g for g in op.get("group_by") or [] if isinstance(g, str))
-        before = self._read(name, value_columns=tuple(sorted(needed)))
+        before = self._read(name, value_columns=tuple(sorted(_value_columns(plan_ops))))
         after, results = ops.apply_plan(before, plan, run_jsl=None)
 
         steps, undo = _diff_to_jsl(before, after)
@@ -309,40 +303,155 @@ class _MetaTable(Table):
 
     def snapshot(self, only: list[str] | None = None) -> dict[str, Any]:
         snap = super().snapshot(only)
+        origin = {c.name: c.origin for c in self.columns}
         for c in snap["columns"]:
-            if c["name"] not in getattr(self, "_read_values", set()) and c["name"] in self._hint:
-                c["n_missing"] = self._hint[c["name"]]
+            o = origin.get(c["name"])
+            if o is not None and o not in getattr(self, "_read_values", set()) and o in self._hint:
+                c["n_missing"] = self._hint[o]
         return snap
 
 
+def _value_columns(plan_ops: list[dict[str, Any]]) -> set[str]:
+    """Columns (by their name in JMP before the plan) whose values the plan needs.
+
+    Walks the ops in order so a name an earlier rename_column introduced maps back
+    to the column's name in JMP. sort_table needs only its keys: JMP moves every
+    column itself when it sorts (see _diff_to_jsl). delete_column needs the deleted
+    column's values, to put it back if the write fails.
+    """
+    to_jmp: dict[str, str] = {}
+    needed: set[str] = set()
+
+    def need(name: Any) -> None:
+        if isinstance(name, str):
+            needed.add(to_jmp.get(name, name))
+
+    for op in plan_ops:
+        if op["op"] == "rename_column":
+            old, new = op["column"], op["new_name"].strip()
+            to_jmp[new] = to_jmp.pop(old, old)
+            continue
+        need(op.get("column"))
+        need(op.get("order_by"))
+        for g in op.get("group_by") or []:
+            need(g)
+        for k in op.get("by") or []:
+            if isinstance(k, dict):
+                need(k.get("column"))
+    return needed
+
+
+GUARD_COL = "_tym_undo_order_"
+SORT_KEY_COL = "_tym_sort_key_"
+
+
 def _diff_to_jsl(before: Table, after: Table) -> tuple[list[str], list[str]]:
-    """JSL that turns ``before`` into ``after``, and JSL that undoes it."""
+    """JSL that turns ``before`` into ``after``, and JSL that undoes it.
+
+    Columns are matched by Column.origin (their name in JMP before the plan), so
+    renames, deletes and reused names line up. The script runs, in order:
+
+    1. a guard column 1..n, only when rows move, so the undo can restore row order;
+    2. deletes (by the JMP name), before renames, so a freed name can be reused;
+    3. renames, through temporary names when one column takes another's old name;
+    4. new columns and value / data type / modeling type writes, compared row by
+       row in the ORIGINAL row order (after's values are un-sorted first);
+    5. the sort, applied once at the end: each row's target position goes into a
+       helper column and JMP sorts by it, so JMP's order is exactly ops.sort_table's
+       (stable, missing last) whatever JMP's own rules are;
+    6. the guard column is deleted.
+    The undo runs the reverse. A deleted column comes back at the end of the table,
+    without its formula or column properties: only its name, types and values.
+    """
     steps: list[str] = []
-    undo: list[str] = []
+    undo: list[str] = []  # built in step order, reversed at the end
+    n = before.n_rows
+    row_order = after.row_order
+    moved = row_order is not None and row_order != list(range(n))
+
+    def unsorted(values: list[Any]) -> list[Any]:
+        if not moved:
+            return values
+        out: list[Any] = [None] * n
+        for i, r in enumerate(row_order):  # type: ignore[arg-type]
+            out[r] = values[i]
+        return out
+
+    if moved:
+        g = f"Column( tymDt, {jsl_str(GUARD_COL)} )"
+        steps.append(
+            f"tymDt << New Column( {jsl_str(GUARD_COL)}, Numeric, \"Ordinal\", Formula( Row() ) );\n"
+            f"tymDt << Run Formulas;\n{g} << Delete Formula;"
+        )
+        undo.append(f"Try( tymDt << Delete Columns( {jsl_str(GUARD_COL)} ) );")
+
+    survivors = {c.origin for c in after.columns if c.origin is not None}
+    for old in before.columns:
+        if old.name in survivors:
+            continue
+        steps.append(f"tymDt << Delete Columns( {jsl_str(old.name)} );")
+        undo.append(
+            f"Try( tymDt << New Column( {jsl_str(old.name)}, {old.data_type}, {jsl_str(old.modeling_type)} );\n"
+            f"  Column( tymDt, {jsl_str(old.name)} ) << Set Values( {jsl_values(old)} ) );"
+        )
+
+    renamed = [(c.origin, c.name) for c in after.columns if c.origin is not None and c.origin != c.name]
+    if renamed:
+        direct = not any(new in survivors for _, new in renamed)
+        hops = [renamed] if direct else [
+            [(o, f"_tym_rename_{i}_") for i, (o, _) in enumerate(renamed)],
+            [(f"_tym_rename_{i}_", new) for i, (_, new) in enumerate(renamed)],
+        ]
+        for hop in hops:
+            for src, dst in hop:
+                steps.append(f"Column( tymDt, {jsl_str(src)} ) << Set Name( {jsl_str(dst)} );")
+                undo.append(f"Try( Column( tymDt, {jsl_str(dst)} ) << Set Name( {jsl_str(src)} ) );")
+
     for col in after.columns:
-        old = before.column(col.name)
         ref = f"Column( tymDt, {jsl_str(col.name)} )"
-        if old is None:
+        values = unsorted(col.values)
+        if col.origin is None:
+            new = Column(col.name, col.data_type, col.modeling_type, values)
             steps.append(
                 f"tymDt << New Column( {jsl_str(col.name)}, {col.data_type}, {jsl_str(col.modeling_type)} );\n"
-                f"{ref} << Set Values( {jsl_values(col)} );"
+                f"{ref} << Set Values( {jsl_values(new)} );"
             )
             undo.append(f"Try( tymDt << Delete Columns( {jsl_str(col.name)} ) );")
             continue
+        old = before.column(col.origin)
+        assert old is not None
         changed_type = old.data_type != col.data_type
         changed_mod = old.modeling_type != col.modeling_type
-        changed_values = _norm(old.values) != _norm(col.values)
+        changed_values = _norm(old.values) != _norm(values)
         if not (changed_type or changed_mod or changed_values):
             continue
         if changed_type:
             steps.append(f"{ref} << Data Type( {col.data_type} );")
             undo.append(f"Try( {ref} << Data Type( {old.data_type} ) );")
         if changed_values:
-            steps.append(f"{ref} << Set Values( {jsl_values(col)} );")
+            steps.append(f"{ref} << Set Values( {jsl_values(Column(col.name, col.data_type, '', values))} );")
             undo.append(f"Try( {ref} << Set Values( {jsl_values(old)} ) );")
         if changed_mod or changed_type:
             steps.append(f"{ref} << Set Modeling Type( {jsl_str(col.modeling_type)} );")
             undo.append(f"Try( {ref} << Set Modeling Type( {jsl_str(old.modeling_type)} ) );")
+
+    if moved:
+        target = [0] * n
+        for i, r in enumerate(row_order):  # type: ignore[arg-type]
+            target[r] = i + 1
+        k = f"Column( tymDt, {jsl_str(SORT_KEY_COL)} )"
+        steps.append(
+            f"tymDt << New Column( {jsl_str(SORT_KEY_COL)}, Numeric, \"Continuous\" );\n"
+            f"{k} << Set Values( [{', '.join(str(t) for t in target)}] );\n"
+            f"tymDt << Sort( By( {k} ), Order( Ascending ), Replace Table );\n"
+            f"tymDt << Delete Columns( {jsl_str(SORT_KEY_COL)} );"
+        )
+        # Undo of the sort runs first: rows go back to the original order (by the
+        # guard column) before any value is restored.
+        undo.append(f"Try( tymDt << Sort( By( Column( tymDt, {jsl_str(GUARD_COL)} ) ), Order( Ascending ), Replace Table ) );")
+        undo.append(f"Try( tymDt << Delete Columns( {jsl_str(SORT_KEY_COL)} ) );")
+        steps.append(f"tymDt << Delete Columns( {jsl_str(GUARD_COL)} );")
+
     undo.reverse()
     return steps, undo
 

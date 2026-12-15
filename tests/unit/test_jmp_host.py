@@ -238,3 +238,113 @@ def test_window_flow(monkeypatch, tmp_path):
     finally:
         jmp_entry.disconnect()
         backend.server.shutdown()
+
+
+# ── rename, delete, modeling type, sort ───────────────────────────────────────
+
+
+def apply(fake, *op_list):
+    return JmpBackend(Direct(), fake).apply_plan({"schema": "jmp_ops_v1", "ops": list(op_list)})
+
+
+def test_rename_writes_set_name_and_keeps_jmp_missing_count():
+    fake = FakeJmp(runs_table())
+    after, _ = apply(fake, {"op": "rename_column", "column": "Temperature", "new_name": "Temp_C"})
+    script = fake.writes[0]
+    assert 'Column( tymDt, "Temperature" ) << Set Name( "Temp_C" );' in script
+    assert "Set Values" not in script and "Sort(" not in script
+    temp = next(c for c in after.snapshot()["columns"] if c["name"] == "Temp_C")
+    assert temp["n_missing"] == 3
+
+
+def test_swapping_names_goes_through_temporary_names():
+    fake = FakeJmp(runs_table())
+    apply(fake,
+          {"op": "rename_column", "column": "Lot", "new_name": "tmp"},
+          {"op": "rename_column", "column": "Batch", "new_name": "Lot"},
+          {"op": "rename_column", "column": "tmp", "new_name": "Batch"})
+    s = fake.writes[0]
+    order = [s.index(x) for x in (
+        'Column( tymDt, "Lot" ) << Set Name( "_tym_rename_0_" )',
+        'Column( tymDt, "Batch" ) << Set Name( "_tym_rename_1_" )',
+        'Column( tymDt, "_tym_rename_0_" ) << Set Name( "Batch" )',
+        'Column( tymDt, "_tym_rename_1_" ) << Set Name( "Lot" )')]
+    assert order == sorted(order)
+
+
+def test_delete_column_and_its_undo():
+    fake = FakeJmp(runs_table(), fail_writes=True)
+    with pytest.raises(AgentError):
+        apply(fake, {"op": "delete_column", "column": "Batch"}, {"op": "create_order"})
+    assert 'tymDt << Delete Columns( "Batch" );' in fake.writes[0]
+    undo = fake.writes[1]
+    assert 'Try( tymDt << New Column( "Batch", Character, "Nominal" );' in undo
+    assert 'Column( tymDt, "Batch" ) << Set Values( {"1", "2", "x", "4", "5"} ) );' in undo
+
+
+def test_delete_then_reuse_the_name():
+    fake = FakeJmp(runs_table())
+    apply(fake, {"op": "delete_column", "column": "Lot"}, {"op": "rename_column", "column": "Batch", "new_name": "Lot"})
+    s = fake.writes[0]
+    assert s.index('Delete Columns( "Lot" )') < s.index('Column( tymDt, "Batch" ) << Set Name( "Lot" )')
+
+
+def test_rename_then_delete_uses_the_jmp_name_and_reads_its_values():
+    fake = FakeJmp(runs_table(), fail_writes=True)
+    with pytest.raises(AgentError):
+        apply(fake, {"op": "rename_column", "column": "Batch", "new_name": "B"}, {"op": "delete_column", "column": "B"},
+              {"op": "create_order"})
+    assert 'tymDt << Delete Columns( "Batch" );' in fake.writes[0] and "Set Name" not in fake.writes[0]
+    assert '{"1", "2", "x", "4", "5"}' in fake.writes[1]
+
+
+def test_set_modeling_type_only_sets_the_type():
+    fake = FakeJmp(runs_table())
+    after, results = apply(fake, {"op": "set_modeling_type", "column": "Seq", "modeling_type": "Ordinal"})
+    assert results[0]["previous"] == "Continuous"
+    script = fake.writes[0]
+    assert 'Column( tymDt, "Seq" ) << Set Modeling Type( "Ordinal" );' in script
+    assert "Set Values" not in script
+
+
+def test_sort_writes_target_positions_and_lets_jmp_move_rows():
+    fake = FakeJmp(runs_table())
+    after, results = apply(fake, {"op": "sort_table", "by": [{"column": "Seq"}]})
+    # Seq = [1, 2, 3, 1, 2] -> new order of original rows: 0, 3, 1, 4, 2
+    assert after.row_order == [0, 3, 1, 4, 2] and results[0]["moved"] == 4
+    s = fake.writes[0]
+    assert 'Column( tymDt, "_tym_sort_key_" ) << Set Values( [1, 3, 5, 2, 4] );' in s
+    assert 'tymDt << Sort( By( Column( tymDt, "_tym_sort_key_" ) ), Order( Ascending ), Replace Table );' in s
+    assert 'tymDt << New Column( "_tym_undo_order_", Numeric, "Ordinal", Formula( Row() ) );' in s
+    assert 'tymDt << Delete Columns( "_tym_undo_order_" );\ntymResult = "ok";' in s
+    assert "Set Values( [70.1" not in s  # no other column is rewritten
+
+
+def test_already_sorted_writes_nothing():
+    fake = FakeJmp(runs_table())
+    apply(fake, {"op": "sort_table", "by": [{"column": "Lot"}]})
+    assert fake.writes == []
+
+
+def test_sort_and_fill_write_values_in_original_row_order():
+    fake = FakeJmp(runs_table())
+    after, _ = apply(fake, {"op": "sort_table", "by": [{"column": "Seq"}]}, {"op": "fill_missing", "column": "Temperature"})
+    # Sorted temps 70.1, ., ., 69.8, . fill backward to 70.1, 70.1, 70.1, 69.8, 69.8;
+    # back in original row order (rows 0, 3, 1, 4, 2):
+    s = fake.writes[0]
+    assert 'Column( tymDt, "Temperature" ) << Set Values( [70.1, 70.1, 69.8, 70.1, 69.8] );' in s
+    assert s.index("Set Values( [70.1, 70.1, 69.8") < s.index("Sort( By")
+    assert after.column("Temperature").values == [70.1, 70.1, 70.1, 69.8, 69.8]
+
+
+def test_failed_sort_plan_restores_row_order_before_values():
+    fake = FakeJmp(runs_table(), fail_writes=True)
+    with pytest.raises(AgentError):
+        apply(fake, {"op": "delete_column", "column": "Batch"},
+              {"op": "sort_table", "by": [{"column": "Seq", "order": "descending"}]},
+              {"op": "fill_missing", "column": "Temperature"})
+    undo = fake.writes[1]
+    resort = undo.index('Sort( By( Column( tymDt, "_tym_undo_order_" ) ), Order( Ascending ), Replace Table )')
+    assert resort < undo.index('Column( tymDt, "Temperature" ) << Set Values( [70.1, ., ., ., 69.8] )')
+    assert resort < undo.index('New Column( "Batch"')
+    assert 'Try( tymDt << Delete Columns( "_tym_undo_order_" ) );\ntymResult = "ok";' in undo

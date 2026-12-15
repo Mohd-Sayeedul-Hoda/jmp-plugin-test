@@ -37,6 +37,9 @@ class Column:
     data_type: str
     modeling_type: str
     values: list[Any]
+    # The column's name when it was read from JMP, before a plan ran (None for a
+    # column an op created). JmpBackend matches columns by it across renames.
+    origin: str | None = None
 
     def n_missing(self) -> int:
         return sum(1 for v in self.values if is_missing(v))

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-from jmp_agent import ops
+from jmp_agent import ops, reports
 from jmp_agent.protocol import NO_TABLE, NOT_SUPPORTED, AgentError
 from jmp_agent.table import Table
 
@@ -27,6 +27,14 @@ class TableBackend(Protocol):
         ...
 
     def export(self, table: str | None, fmt: str) -> bytes: ...
+
+    def read_values(self, table: str | None, columns: list[str]) -> Table:
+        """The table with values read for ``columns`` (others may be left empty)."""
+        ...
+
+    def open_report(self, spec: dict[str, Any], table: str | None = None) -> dict[str, Any]:
+        """Open a validated jmp_report_v1 report. Returns at least drawn, window_title, table."""
+        ...
 
 
 class MemoryBackend:
@@ -63,3 +71,12 @@ class MemoryBackend:
         if fmt != "csv":
             raise AgentError(NOT_SUPPORTED, "only csv export is available outside JMP")
         return t.to_csv().encode("utf-8")
+
+    def read_values(self, table: str | None, columns: list[str]) -> Table:
+        return self.current_table(table)
+
+    def open_report(self, spec: dict[str, Any], table: str | None = None) -> dict[str, Any]:
+        """A dry run: builds the JSL JMP would run and returns it instead."""
+        t = self.current_table(table)
+        script = reports.build_jsl(spec, t.name)
+        return {"drawn": False, "window_title": "", "table": t.name, "jsl": script}

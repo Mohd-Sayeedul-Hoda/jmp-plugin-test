@@ -33,7 +33,9 @@ GET_STATUS = "get_status"
 EXTRACT = "extract"
 APPLY_PLAN = "apply_plan"
 EXPORT = "export"
-COMMANDS = frozenset({GET_STATUS, EXTRACT, APPLY_PLAN, EXPORT})
+SUMMARIZE = "summarize"
+OPEN_REPORT = "open_report"
+COMMANDS = frozenset({GET_STATUS, EXTRACT, APPLY_PLAN, EXPORT, SUMMARIZE, OPEN_REPORT})
 
 # Error codes. The shared ones come from envelope.go; the JMP ones from
 # capabilities_jmp.go. They pass through the hub unchanged.

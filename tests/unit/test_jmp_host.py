@@ -348,3 +348,50 @@ def test_failed_sort_plan_restores_row_order_before_values():
     assert resort < undo.index('Column( tymDt, "Temperature" ) << Set Values( [70.1, ., ., ., 69.8] )')
     assert resort < undo.index('New Column( "Batch"')
     assert 'Try( tymDt << Delete Columns( "_tym_undo_order_" ) );\ntymResult = "ok";' in undo
+
+
+def test_summarize_reads_only_the_columns_it_needs():
+    from jmp_agent.service import CommandService
+    class Recording(FakeTable):
+        read = []
+
+        def __getitem__(self, key):
+            self.read.append(key)
+            return super().__getitem__(key)
+
+    t = runs_table()
+    rec = Recording(t.name, t.columns, t.modeling)
+    fake = FakeJmp(rec)
+    out = CommandService(JmpBackend(Direct(), fake)).handle("summarize", {"columns": ["Temperature"], "group_by": ["Lot"]})
+    assert [g["columns"]["Temperature"]["n"] for g in out["groups"]] == [1, 1]
+    assert sorted(rec.read) == ["Lot", "Temperature"] and fake.writes == []
+
+
+def test_open_report_runs_the_built_jsl_and_returns_the_window_title():
+    from jmp_agent.service import CommandService
+
+    class TitledJmp(FakeJmp):
+        def run_jsl(self, script):
+            if "Graph Builder(" in script:
+                self.writes.append(script)
+                path = re.search(r'Save Text File\( "([^"]+)"', script).group(1)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("ok\nRuns - Graph Builder")
+                return
+            super().run_jsl(script)
+
+    fake = TitledJmp(runs_table())
+    out = CommandService(JmpBackend(Direct(), fake)).handle("open_report", {
+        "schema": "jmp_report_v1", "report": "graph_builder", "chart": "scatter", "x": "Seq", "y": "Temperature"})
+    assert out == {"ok": True, "report": "graph_builder", "chart": "scatter", "drawn": True,
+                   "window_title": "Runs - Graph Builder", "table": "Runs"}
+    assert 'Points( X, Y, Legend( 1 ) )' in fake.writes[0]
+
+
+def test_open_report_jsl_failure_is_reported():
+    from jmp_agent.service import CommandService
+    fake = FakeJmp(runs_table(), fail_writes=True)
+    with pytest.raises(AgentError) as err:
+        CommandService(JmpBackend(Direct(), fake)).handle("open_report", {
+            "schema": "jmp_report_v1", "report": "distribution", "columns": ["Lot"]})
+    assert err.value.code == "jsl_failed" and "fake write failure" in err.value.message

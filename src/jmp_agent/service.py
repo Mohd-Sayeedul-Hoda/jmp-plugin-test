@@ -10,6 +10,7 @@ import base64
 import hashlib
 from typing import Any, Callable
 
+from jmp_agent import reports, stats
 from jmp_agent.backend import TableBackend
 from jmp_agent.protocol import (
     APPLY_PLAN,
@@ -22,6 +23,8 @@ from jmp_agent.protocol import (
     GET_STATUS,
     NO_TABLE,
     NOT_SUPPORTED,
+    OPEN_REPORT,
+    SUMMARIZE,
     TOO_LARGE,
     AgentError,
 )
@@ -48,6 +51,10 @@ class CommandService:
             return self.apply_plan(args)
         if command == EXPORT:
             return self.export(_opt_str(args, "table"), _opt_str(args, "format") or "csv")
+        if command == SUMMARIZE:
+            return self.summarize(args)
+        if command == OPEN_REPORT:
+            return self.open_report(args)
         raise AgentError(NOT_SUPPORTED, f"the JMP add-in does not support {command}")
 
     def get_status(self) -> dict[str, Any]:
@@ -87,6 +94,30 @@ class CommandService:
             out["plan_id"] = plan["plan_id"]
         return out
 
+    def summarize(self, args: dict[str, Any]) -> dict[str, Any]:
+        _check_fields(SUMMARIZE, args, set(stats.SUMMARIZE_FIELDS))
+        table = _opt_str(args, "table")
+        columns = _opt_str_list(args, "columns")
+        if not columns:
+            raise AgentError(BAD_REQUEST, "columns is required: a list of 1 to 50 column names")
+        group_by = _opt_str_list(args, "group_by") or []
+        max_groups = args.get("max_groups", stats.DEFAULT_MAX_GROUPS)
+        if isinstance(max_groups, bool) or not isinstance(max_groups, int):
+            raise AgentError(BAD_REQUEST, "max_groups must be an integer")
+        t = self._backend.read_values(table, list(dict.fromkeys(columns + group_by)))
+        return stats.summarize(t, columns, group_by, max_groups)
+
+    def open_report(self, args: dict[str, Any]) -> dict[str, Any]:
+        table = _opt_str(args, "table")
+        t = self._backend.current_table(table)
+        spec = reports.validate(args, t)
+        out = self._backend.open_report(spec, table)
+        reply: dict[str, Any] = {"ok": True, "report": spec["report"]}
+        if "chart" in spec:
+            reply["chart"] = spec["chart"]
+        reply.update(out)
+        return reply
+
     def export(self, table: str | None, fmt: str) -> dict[str, Any]:
         if fmt not in EXPORT_FORMATS:
             raise AgentError(BAD_REQUEST, f"format must be one of {', '.join(EXPORT_FORMATS)}")
@@ -101,6 +132,12 @@ class CommandService:
             "sha256": hashlib.sha256(data).hexdigest(),
             "content_base64": base64.b64encode(data).decode("ascii"),
         }
+
+
+def _check_fields(command: str, args: dict[str, Any], allowed: set[str]) -> None:
+    unknown = set(args) - allowed
+    if unknown:
+        raise AgentError(BAD_REQUEST, f"{command}: unknown field(s) {', '.join(sorted(unknown))}; allowed: {', '.join(sorted(allowed))}")
 
 
 def _opt_str(args: dict[str, Any], key: str) -> str | None:

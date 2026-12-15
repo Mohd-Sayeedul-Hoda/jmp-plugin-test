@@ -78,3 +78,44 @@ def test_unknown_command_and_bad_payload():
     with pytest.raises(AgentError) as e:
         svc().handle("extract", ["x"])
     assert e.value.code == "bad_request"
+
+
+def test_summarize():
+    out = svc().handle("summarize", {"columns": ["Temperature"], "group_by": ["Lot"]})
+    assert [g["key"] for g in out["groups"]] == [{"Lot": "A"}, {"Lot": "B"}]
+    a = out["groups"][0]["columns"]["Temperature"]
+    assert a == {"type": "Numeric", "n": 1, "n_missing": 1, "mean": 1.0, "std": None,
+                 "min": 1.0, "q1": 1.0, "median": 1.0, "q3": 1.0, "max": 1.0}
+
+
+@pytest.mark.parametrize("payload,match", [
+    ({}, "columns is required"),
+    ({"columns": "Temperature"}, "list of strings"),
+    ({"columns": ["Temperature"], "group_by": "Lot"}, "list of strings"),
+    ({"columns": ["Temperature"], "max_groups": True}, "integer"),
+    ({"columns": ["Temperature"], "max_groups": 2.5}, "integer"),
+    ({"columns": ["Temperature"], "where": "x"}, "unknown field"),
+])
+def test_summarize_payload_errors(payload, match):
+    with pytest.raises(AgentError, match=match) as e:
+        svc().handle("summarize", payload)
+    assert e.value.code == "bad_request"
+
+
+def test_open_report_dry_run():
+    out = svc().handle("open_report", {"schema": "jmp_report_v1", "report": "graph_builder",
+                                       "chart": "histogram", "x": "Temperature"})
+    assert out["ok"] is True and out["report"] == "graph_builder" and out["chart"] == "histogram"
+    assert out["drawn"] is False and out["table"] == "Runs"
+    assert "Histogram( X, Legend( 1 ) )" in out["jsl"]
+    dist = svc().handle("open_report", {"schema": "jmp_report_v1", "report": "distribution", "columns": ["Lot"]})
+    assert "chart" not in dist and "Distribution(" in dist["jsl"]
+
+
+def test_open_report_errors():
+    with pytest.raises(AgentError) as e:
+        svc().handle("open_report", {"schema": "jmp_report_v1", "report": "graph_builder", "chart": "histogram", "x": "Nope"})
+    assert e.value.code == "column_not_found"
+    with pytest.raises(AgentError) as e:
+        svc().handle("open_report", {"schema": "jmp_report_v1", "report": "distribution", "columns": ["Lot"], "table": "Other"})
+    assert e.value.code == "no_table"

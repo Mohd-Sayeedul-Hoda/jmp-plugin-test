@@ -34,7 +34,7 @@ import time
 import uuid
 from typing import Any, Callable
 
-from jmp_agent import ops
+from jmp_agent import ops, reports
 from jmp_agent.jsl import jsl_number, jsl_str, table_ref
 from jmp_agent.protocol import INTERNAL, JSL_FAILED, NO_TABLE, NOT_SUPPORTED, AgentError
 from jmp_agent.table import CHARACTER, NUMERIC, Column, Table, is_missing
@@ -167,6 +167,16 @@ class JmpBackend:
             raise AgentError(NOT_SUPPORTED, "only csv export is available for now")
         t = self._main.call(lambda: self._read(table, value_columns=None))
         return t.to_csv().encode("utf-8")
+
+    def read_values(self, table: str | None, columns: list[str]) -> Table:
+        return self._main.call(lambda: self._read(table, value_columns=tuple(columns)))
+
+    def open_report(self, spec: dict[str, Any], table: str | None = None) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            t = self._meta(table)
+            title = self._jsl(reports.build_jsl(spec, t["name"])).strip()
+            return {"drawn": True, "window_title": title, "table": t["name"]}
+        return self._main.call(run)
 
     # ── reading ───────────────────────────────────────────────────────────
 

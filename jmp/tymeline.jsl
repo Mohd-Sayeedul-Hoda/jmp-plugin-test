@@ -140,7 +140,7 @@ tymSetup = tymeline_entry.setup(tymHome)
 		1;
 	),
 	V List Box(
-		Text Box( "Chat with your Tymeline agent about the open data table. Only column information leaves this computer." ),
+		Text Box( "Chat with your Tymeline agent about the open data table: it can clean it up, summarize it and draw charts." ),
 		Spacer Box( Size( 1, 6 ) ),
 		H List Box(
 			Text Box( "Token  " ),

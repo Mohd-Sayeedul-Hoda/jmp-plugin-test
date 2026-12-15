@@ -3,7 +3,8 @@
 
 JMP dials out and this script listens, the same way as the AutoCAD and FreeCAD
 gateway scripts. Once the add-in connects, you type commands here and they go
-straight to JMP over agent_ws_v1 (get_status / extract / apply_plan / export).
+straight to JMP over agent_ws_v1 (get_status / extract / apply_plan / export /
+summarize / open_report).
 
 Run it on the same PC as JMP. The add-in only trusts loopback or *.tymeline.app,
 so 127.0.0.1 is the simple path (no port forwarding):
@@ -29,8 +30,10 @@ is sent as the Bearer token instead. MODAL_AUTH_HEADERS=1 sends Modal-Key / Moda
 headers instead, for Modal endpoints that use those.
 
 Then type in the JMP window's chat box and click Send: the model answers there and
-works on the table through get_status / extract / apply_plan. Plain text typed at
-the jmp> prompt goes to the same model. Row values never go to the model.
+works on the table through get_status / extract / apply_plan, opens charts through
+open_report (draw_chart, distribution) and reads numbers through summarize
+(summary_stats). Plain text typed at the jmp> prompt goes to the same model. The model
+sees column information and summary statistics, not row values.
 
 Without credentials (or with --no-llm), a chat message from JMP just shows up here
 and you answer it yourself with `reply <text>`.
@@ -85,7 +88,9 @@ Commands (sent to the JMP add-in):
   apply JSON                          apply_plan with a list of ops, or a whole plan object
                                         apply [{"op":"create_order"},{"op":"fill_missing","column":"Temperature"}]
   export [FILE]                       export CSV; prints the first lines, or saves to FILE
-  raw COMMAND [JSON]                  send any command with any payload (to test errors)
+  raw COMMAND [JSON]                  send any command with any payload (to test errors), e.g.
+                                        raw summarize {"columns":["Temperature"],"group_by":["Lot"]}
+                                        raw open_report {"schema":"jmp_report_v1","report":"graph_builder","chart":"histogram","x":"Temperature"}
   ping                                app-level ping; the add-in should answer pong
 LLM (when Modal proxy tokens or LLM_API_KEY are set):
   any other text, or ask TEXT         send it to the model; it drives JMP with tools
@@ -252,52 +257,183 @@ class Gateway:
 
 # ── LLM agent ─────────────────────────────────────────────────────────────
 
-# Same rules as autocad-agent-backend internal/prompt/system_jmp.md.
-SYSTEM_PROMPT = """You are a data-preparation agent working on a live JMP data table through a plugin.
-You can read the table's column information and change the table by submitting one operations plan.
-You never change the table any other way.
+# Same rules as autocad-agent-backend internal/prompt/system_jmp.md (copied; keep in step).
+SYSTEM_PROMPT = """You are a data-preparation and analysis agent working on a live JMP data table through a plugin.
+You can read the table's column information, get summary statistics, open charts and Distribution reports
+in JMP for the person to see, and change the table by submitting one operations plan.
+You never change the table any other way, and you never write JSL. This is not AutoCAD and not KiCad.
 
-Tools:
+## Your tools
+
 - get_status() -> the open table: name, row and column counts, columns, selected columns, JMP version.
-- extract(columns?) -> column metadata: name, data_type (Numeric or Character), modeling_type
-  (Continuous, Nominal or Ordinal) and n_missing. Row values are never sent to you.
-- apply_plan(ops) -> executes one jmp_ops_v1 plan. The plan is atomic: if one op fails, nothing changes.
+- extract(table?, columns?) -> column metadata: name, data_type (Numeric or Character),
+  modeling_type (Continuous, Nominal or Ordinal) and n_missing.
+- summary_stats(columns, group_by?, max_groups?, table?) -> numbers computed in JMP: for Numeric columns
+  n, n_missing, mean, std, min, q1, median, q3, max; for Character columns n, n_missing, n_levels and the
+  most frequent values. group_by (up to 2 columns) gives one set per group.
+- draw_chart(chart, x, y?, color?, overlay?, group_x?, group_y?, wrap?, summary?, title?, table?) -> opens a
+  Graph Builder window in JMP. The person sees it; you get its window title back.
+- distribution(columns, by?, stack?, title?, table?) -> opens JMP's Distribution report for 1 to 20 columns.
+- apply_plan(ops) -> executes one jmp_ops_v1 plan (pass the ops list; the schema is added for you). The plan is atomic: if one op fails, nothing changes.
 
-Ops (jmp_ops_v1):
-- create_order {order_col_name?}: adds a column numbering the rows 1..n in their current order (default "_OrigOrder_").
-- fill_missing {column, direction?, group_by?, order_by?}: fills empty cells in one column.
-  backward (default) copies the nearest earlier non-missing value; forward the nearest later one;
-  nearest the closer of the two. Rows are visited in order_by order, separately within each group_by
-  group (a list of column names). A cell with no donor stays empty.
-- to_numeric {column, sample_rate?, change_threshold?, allow_int?}: turns a Character column into Numeric
-  when at least change_threshold (default 1 = all) of sampled values are numbers. allow_int 1 keeps
-  whole-number columns Ordinal.
+## Charts (draw_chart)
 
-Example ops: [{"op":"create_order"},{"op":"fill_missing","column":"Temperature","group_by":["Lot"],"order_by":"Seq"}]
+| chart | x | y |
+|---|---|---|
+| scatter, smoother, line_fit | Numeric | Numeric |
+| line | any (usually time or sequence) | Numeric |
+| bar | any (best Nominal or Ordinal) | Numeric, optional: no y = counts; summary mean (default), sum, n or median |
+| box | any (categorical recommended) | Numeric |
+| histogram | Numeric | none |
 
-How to work:
-1. Call get_status first.
-2. Use only column names you have read; names are case-sensitive.
-3. If the request is ambiguous (which column, which direction, grouped or not), ask one short question.
-4. Build ONE plan and call apply_plan once.
-5. Report what changed from the op results (cells filled, still missing, columns added or converted), briefly.
-If no_table comes back, tell the person to open a data table in JMP. If they ask for something no op can do
-(charts, models, formulas), say so plainly."""
+color, overlay, group_x, group_y and wrap take any column. wrap cannot be used with group_x.
+Each role needs a different column. smoother adds a smooth curve, line_fit a straight fitted line.
+
+## Ops (jmp_ops_v1)
+
+- create_order {order_col_name?} -> adds a column numbering the rows 1..n in their current order.
+  Default name "_OrigOrder_". Add it before sorting if the person may want the original order back.
+- fill_missing {column, direction?, group_by?, order_by?} -> fills empty cells in one column.
+  * backward (default): copy the nearest earlier non-missing value (carry the last value forward).
+  * forward: copy the nearest later non-missing value.
+  * nearest: the closer of the two; a tie takes the earlier one.
+  Rows are visited in order_by order, separately within each group_by group. Values never cross groups.
+  A cell with no donor in that direction stays empty.
+- to_numeric {column, sample_rate?, change_threshold?, allow_int?} -> turns a Character column into Numeric
+  when at least change_threshold (default 1 = all) of the sampled values are numbers. Values that are not
+  numbers become missing. allow_int 1 keeps whole-number columns Ordinal.
+- rename_column {column, new_name} -> renames a column. The new name must not be taken (names are
+  case-sensitive). Later ops in the same plan use the new name.
+- delete_column {column} -> removes a column. Never the last one.
+- set_modeling_type {column, modeling_type} -> Continuous, Ordinal or Nominal. A Character column can only be
+  Nominal or Ordinal (convert it with to_numeric first).
+- sort_table {by: [{column, order?}]} -> sorts all rows by 1 to 5 keys, order ascending (default) or
+  descending. Stable: ties keep their order. Missing values sort last in both directions.
+
+Example plan:
+{"schema": "jmp_ops_v1", "ops": [
+  {"op": "create_order"},
+  {"op": "fill_missing", "column": "Temperature", "direction": "backward", "group_by": ["Lot"], "order_by": "Seq"}
+]}
+
+## How to work
+
+1. Call get_status() first.
+2. Use only column names you have read. Never invent one. Names are case-sensitive.
+3. If the request is ambiguous (which column, which direction, grouped or not), ask one short question first.
+4. Changes to the table: build ONE jmp_ops_v1 plan and call apply_plan() once.
+5. "Show me / plot / chart" requests: pick the chart from the table above and call draw_chart once
+   (distribution for "distribution of", "histogram and stats of several columns"). Then tell the person
+   which window opened. If a chart needs a clean-up first (e.g. a numeric batch id used as color should be
+   Nominal), apply that plan first.
+6. Questions about numbers (averages, spread, counts by group): call summary_stats and answer from it.
+7. Report what changed using the op results: cells filled, what is still missing, columns added, renamed,
+   deleted or converted, rows moved.
+
+Examples:
+- "plot yield against temperature by lot" -> get_status, then
+  draw_chart {"chart": "scatter", "x": "Temperature", "y": "Yield", "color": "Lot"}.
+- "rename temp_c to Temperature, make Batch nominal, sort by Date" -> get_status, then one apply_plan:
+  {"schema": "jmp_ops_v1", "ops": [
+    {"op": "rename_column", "column": "temp_c", "new_name": "Temperature"},
+    {"op": "set_modeling_type", "column": "Batch", "modeling_type": "Nominal"},
+    {"op": "sort_table", "by": [{"column": "Date"}]}
+  ]}
+
+## Hard rules
+
+- Summary statistics come back to you through summary_stats; do not ask for raw row values and do not
+  guess them.
+- On bad_request or column_not_found from any tool, read the message, fix the request (call extract if a name
+  was wrong) and retry. At most twice.
+- If a tool returns no_table, tell the person to open or select a data table in JMP.
+- If apply_plan returns user_rejected, tell the person and do not retry.
+- If draw_chart or distribution returns jsl_failed, tell the person JMP could not open the report and quote
+  the message; do not retry the same request.
+- Models, fitted statistics (Fit Y by X, Fit Model, control charts) and formula columns are not available
+  yet. Say so plainly and suggest how they can do it in JMP themselves."""
+
+CHARTS = ["scatter", "line", "bar", "box", "histogram", "smoother", "line_fit"]
+
+
+def _col(description: str) -> dict[str, Any]:
+    return {"type": "string", "description": description}
+
 
 TOOLS: list[dict[str, Any]] = [
     {"type": "function", "function": {
-        "name": "get_status", "description": "Read the open JMP table: name, rows, columns with types and missing counts.",
+        "name": "get_status", "description": "Read the open JMP table: name, rows, columns with types and missing counts. Call first.",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
         "name": "extract", "description": "Column metadata for the current table. Omit columns for all.",
         "parameters": {"type": "object", "properties": {
             "columns": {"type": "array", "items": {"type": "string"}}}}}},
     {"type": "function", "function": {
-        "name": "apply_plan", "description": "Run one atomic jmp_ops_v1 plan on the current table.",
+        "name": "apply_plan", "description": (
+            "Run one atomic jmp_ops_v1 plan on the current table. Ops: create_order, fill_missing, to_numeric, "
+            "rename_column {column, new_name}, delete_column {column}, set_modeling_type {column, modeling_type: "
+            "Continuous|Ordinal|Nominal}, sort_table {by: [{column, order?: ascending|descending}]}."),
         "parameters": {"type": "object", "required": ["ops"], "properties": {
-            "ops": {"type": "array", "description": "jmp_ops_v1 ops: create_order, fill_missing, to_numeric.",
+            "ops": {"type": "array", "description": "jmp_ops_v1 ops, each an object with an op field.",
                     "items": {"type": "object", "additionalProperties": True}}}}}},
+    {"type": "function", "function": {
+        "name": "draw_chart", "description": (
+            "Open a Graph Builder chart in JMP for the person to see. Column names must come from get_status. "
+            "scatter, smoother, line_fit: x Numeric, y Numeric. line: x any, y Numeric. bar: x any, y Numeric "
+            "optional (no y = counts), summary mean|sum|n|median. box: x any, y Numeric. histogram: x Numeric, no y. "
+            "color, overlay, group_x, group_y, wrap take any column; wrap not with group_x; each role a different column."),
+        "parameters": {"type": "object", "required": ["chart", "x"], "properties": {
+            "chart": {"type": "string", "enum": CHARTS},
+            "x": _col("Column on the x axis."),
+            "y": _col("Column on the y axis (Numeric). Not for histogram."),
+            "color": _col("Colour and legend by this column."),
+            "overlay": _col("One series per level of this column."),
+            "group_x": _col("Panels side by side."),
+            "group_y": _col("Panels stacked."),
+            "wrap": _col("Wrapped grid of panels. Not with group_x."),
+            "summary": {"type": "string", "enum": ["mean", "sum", "n", "median"], "description": "bar only."},
+            "title": {"type": "string", "description": "Window and graph title, up to 200 characters."}}}}},
+    {"type": "function", "function": {
+        "name": "distribution", "description": (
+            "Open JMP's Distribution report for 1 to 20 columns: histogram, box plot, quantiles and stats for Numeric "
+            "columns, frequencies for Character columns. by = one report per level; stack = horizontal layout."),
+        "parameters": {"type": "object", "required": ["columns"], "properties": {
+            "columns": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20},
+            "by": _col("One Distribution per level of this column."),
+            "stack": {"type": "boolean"},
+            "title": {"type": "string"}}}}},
+    {"type": "function", "function": {
+        "name": "summary_stats", "description": (
+            "Read-only summary statistics computed in JMP: Numeric n, n_missing, mean, std, min, q1, median, q3, max; "
+            "Character n, n_missing, n_levels, top values. group_by (up to 2 columns) gives one set per group."),
+        "parameters": {"type": "object", "required": ["columns"], "properties": {
+            "columns": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50},
+            "group_by": {"type": "array", "items": {"type": "string"}, "maxItems": 2},
+            "max_groups": {"type": "integer", "minimum": 1, "maximum": 200}}}}},
 ]
+
+# A summary_stats reply bigger than this is trimmed before it goes to the model.
+MAX_SUMMARY_GROUPS = 50
+MAX_SUMMARY_CHARS = 32 * 1024
+
+
+def _pick(args: dict[str, Any], *keys: str) -> dict[str, Any]:
+    return {k: args[k] for k in keys if args.get(k) is not None}
+
+
+def _trim_summary(body: Any) -> Any:
+    if not isinstance(body, dict) or not isinstance(body.get("groups"), list):
+        return body
+    groups = body["groups"]
+    keep = min(len(groups), MAX_SUMMARY_GROUPS)
+    while keep > 1 and len(json.dumps({**body, "groups": groups[:keep]}, default=str)) > MAX_SUMMARY_CHARS:
+        keep //= 2
+    if keep == len(groups):
+        return body
+    return {**body, "groups": groups[:keep], "_truncated": {
+        "groups_shown": keep, "groups_total": len(groups),
+        "hint": "Ask for fewer columns or group_by columns, or a smaller max_groups."}}
+
 
 MAX_TOOL_STEPS = 12
 LLM_TIMEOUT_S = 300.0
@@ -384,6 +520,16 @@ class Agent:
             if not isinstance(ops, list):
                 return {"error": "bad_request", "message": "ops must be a list"}
             reply = self.gw.call("apply_plan", plan(*ops))
+        elif name == "draw_chart":
+            payload = _pick(args, "chart", "x", "y", "color", "overlay", "group_x", "group_y", "wrap", "summary", "title")
+            reply = self.gw.call("open_report", {"schema": "jmp_report_v1", "report": "graph_builder", **payload})
+        elif name == "distribution":
+            payload = _pick(args, "columns", "by", "stack", "title")
+            reply = self.gw.call("open_report", {"schema": "jmp_report_v1", "report": "distribution", **payload})
+        elif name == "summary_stats":
+            reply = self.gw.call("summarize", _pick(args, "columns", "group_by", "max_groups"))
+            if reply.get("type") != "error":
+                return _trim_summary(reply.get("payload"))
         else:
             return {"error": "unknown_tool", "message": name}
         return reply.get("payload")

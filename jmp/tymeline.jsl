@@ -30,6 +30,14 @@ import sys, os
 _tym_py = os.path.join(tymHome, 'python')
 if os.path.isdir(_tym_py) and _tym_py not in sys.path:
     sys.path.insert(0, _tym_py)
+# JMP keeps imported modules until it restarts: after an add-in update, close the old
+# connection and drop the old code so this window runs the installed version.
+try:
+    tymeline_entry.disconnect()
+except Exception:
+    pass
+for _tym_m in [m for m in sys.modules if m == 'jmp_agent' or m.startswith('jmp_agent.')]:
+    del sys.modules[_tym_m]
 import jmp_agent.jmp_entry as tymeline_entry
 tymSetup = tymeline_entry.setup(tymHome)
 ]\" );
@@ -105,7 +113,11 @@ tymSetup = tymeline_entry.setup(tymHome)
 		::tymAppend( Python Get( tymOut ) );
 		::tymStatus << Set Text( Python Get( tymState ) );
 	,
-		::tymAppend( "Tymeline: " || Char( exception_msg ) )
+		// Show an error once, not on every tick.
+		If( Char( exception_msg ) != ::tymLastError,
+			::tymLastError = Char( exception_msg );
+			::tymAppend( "Tymeline: " || ::tymLastError );
+		)
 	);
 );
 
@@ -119,6 +131,7 @@ tymSetup = tymeline_entry.setup(tymHome)
 );
 
 ::tymRunning = 0;
+::tymLastError = "";
 ::tymWin = New Window( "Tymeline Agent",
 	<<On Close(
 		::tymRunning = 0;

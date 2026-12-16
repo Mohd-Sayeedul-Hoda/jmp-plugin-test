@@ -12,6 +12,8 @@ thread, and hands new chat lines to the window.
     ask(prompt)        send a chat message to the agent
     cancel()           stop the agent's current turn
     pump()             run queued JMP work; returns new chat lines ('' if none)
+    pump_chat()        the same, as JSON chat messages with the agent's markdown in blocks (chat_render)
+    chat_json(text)    a line from connect()/ask()/... as the same JSON, for the window
     status_text()      one line for the window's status bar
     disconnect()
     diagnose()         what this JMP offers (Python, jmp module, JSL bridge, report templates), for bug reports
@@ -26,7 +28,7 @@ import time
 import traceback
 from typing import Any
 
-from jmp_agent import device_id, pairing, paths
+from jmp_agent import chat_render, device_id, pairing, paths
 from jmp_agent.jmp_host import JmpBackend, MainThread
 from jmp_agent.protocol import EVENT_AGENT_PROGRESS, EVENT_AGENT_REPLY, AgentError
 from jmp_agent.service import CommandService
@@ -56,7 +58,8 @@ class _State:
         self.backend: JmpBackend | None = None
         self.client: PolledWsClient | None = None
         self.token: pairing.PairingToken | None = None
-        self.lines: "queue.Queue[str]" = queue.Queue()
+        # (role, text): role is agent, error, system or progress (chat_render.message).
+        self.lines: "queue.Queue[tuple[str, str]]" = queue.Queue()
         self.request_id = ""
         self.pumps = 0
         self.timer_pumps = 0
@@ -112,7 +115,7 @@ def connect(token_text: str = "") -> str:
 
     client = PolledWsClient(
         tok, service, device_id.get_or_create(),
-        notify=lambda msg: _S.lines.put(f"Tymeline: {msg}"),
+        notify=lambda msg: _S.lines.put(("system", str(msg))),
         document=document,
         on_event=_on_event,
         host_version=backend.host_version,
@@ -156,13 +159,13 @@ def _serve_turn(client: PolledWsClient, request_id: str) -> None:
     deadline = time.monotonic() + _ASK_WAIT_SECONDS
     while _S.replied != request_id and time.monotonic() < deadline:
         if client.state != CONNECTED:
-            _S.lines.put("Tymeline: the connection dropped during the agent's turn.")
+            _S.lines.put(("system", "the connection dropped during the agent's turn."))
             return
         _S.main.pump()
         client.poll()
         time.sleep(0.02)
     if _S.replied != request_id:
-        _S.lines.put("Tymeline: no reply from the agent yet. Click Send again, or check the agent.")
+        _S.lines.put(("system", "no reply from the agent yet. Click Send again, or check the agent."))
 
 
 def cancel() -> str:
@@ -175,7 +178,27 @@ def cancel() -> str:
     return ""
 
 
+_PREFIX = {"agent": "Agent: ", "system": "Tymeline: ", "progress": "   ... ", "error": ""}
+
+
 def pump(from_timer: bool = False) -> str:
+    """Run queued work; new chat lines as plain text."""
+    return "\n".join(_PREFIX.get(role, "") + text for role, text in _pump(from_timer))
+
+
+def pump_chat(from_timer: bool = False) -> str:
+    """Run queued work; new chat messages as JSON for the window ('' if none)."""
+    items = _pump(from_timer)
+    return chat_render.to_json(items) if items else ""
+
+
+def chat_json(text: str) -> str:
+    """Lines returned by connect(), ask(), cancel(), ... as chat JSON ('' if empty)."""
+    items = [chat_render.classify(line) for line in (text or "").split("\n") if line.strip()]
+    return chat_render.to_json(items) if items else ""
+
+
+def _pump(from_timer: bool) -> list[tuple[str, str]]:
     _S.pumps += 1
     if from_timer:
         _S.timer_pumps += 1
@@ -190,13 +213,13 @@ def pump(from_timer: bool = False) -> str:
             client.poll()
         except Exception:  # noqa: BLE001 - poll() handles its own failures; never break the timer
             _LOG.exception("poll failed")
-    out = []
+    out: list[tuple[str, str]] = []
     while True:
         try:
             out.append(_S.lines.get_nowait())
         except queue.Empty:
             break
-    return "\n".join(out)
+    return out
 
 
 def status_text() -> str:
@@ -280,14 +303,14 @@ def _on_event(event: str, payload: dict[str, Any]) -> None:
     message = str(payload.get("message") or "").strip()
     if event == EVENT_AGENT_PROGRESS:
         if message:
-            _S.lines.put(f"   ... {message}")
+            _S.lines.put(("progress", message))
     elif event == EVENT_AGENT_REPLY:
         _S.replied = str(payload.get("request_id") or "")
         if payload.get("ok"):
-            _S.lines.put(f"Agent: {message or 'Done.'}")
+            _S.lines.put(("agent", message or "Done."))
         else:
             code = payload.get("error") or "error"
-            _S.lines.put(f"Agent ({code}): {message}")
+            _S.lines.put(("error", f"Agent ({code}): {message}"))
 
 
 def _log_to_file() -> None:

@@ -50,15 +50,150 @@ tymSetup = tymeline_entry.setup(tymHome)
 		"\!nIf the message mentions websockets, run this in a Python script window: import jmputils; jmputils.jpip('install', 'websockets')";
 );
 
-::tymAppend = Function( {line},
-	{old},
-	If( !Is Empty( line ) & Length( line ) > 0,
-		old = ::tymLog << Get Text;
-		If( Length( old ) > 0,
-			::tymLog << Set Text( old || "\!n" || line ),
-			::tymLog << Set Text( line )
+// ── Chat transcript ───────────────────────────────────────────────────────────
+// Each message is its own box in ::tymChat: your messages on the right in blue, the
+// agent's on the left with its markdown drawn (chat_render.py makes the blocks),
+// notices small and grey, errors in red. Progress updates one "Thinking" line.
+
+::tymWrap = 500;
+::tymScrollDown = Function( {},
+	Try( ::tymScroll << Set Scroll Position( 0, 1000000 ) )
+);
+
+::tymLabel = Function( {text},
+	{t},
+	t = Text Box( text );
+	Try( t << Set Font Size( 8 ) );
+	Try( t << Font Color( "Gray" ) );
+	t;
+);
+
+::tymBubble = Function( {content, bg},
+	{b},
+	b = Border Box( Left( 10 ), Right( 10 ), Top( 6 ), Bottom( 6 ), content );
+	Try( b << Background Color( bg ) );
+	b;
+);
+
+::tymAddUser = Function( {text},
+	::tymChat << Append(
+		H List Box(
+			Spacer Box( Size( 120, 1 ) ),
+			V List Box(
+				::tymLabel( "You" ),
+				::tymBubble( Text Box( text, <<Set Wrap( ::tymWrap - 80 ) ), RGB Color( 0.86, 0.92, 1 ) )
+			)
+		)
+	);
+	::tymChat << Append( Spacer Box( Size( 1, 8 ) ) );
+);
+
+// The agent's reply: one box per markdown block.
+::tymBlocks = Function( {blks},
+	{box, i, b, k, t, tc, prev},
+	box = V List Box();
+	prev = "";
+	For( i = 1, i <= N Items( blks ), i++,
+		b = blks[i];
+		k = b["kind"];
+		If(
+			k == "h",
+				t = Text Box( "<b>" || b["markup"] || "</b>", <<Markup, <<Set Wrap( ::tymWrap ) );
+				Try( t << Set Font Size( Match( b["level"], 1, 14, 2, 12, 11 ) ) ),
+			k == "p",
+				t = Text Box( b["markup"], <<Markup, <<Set Wrap( ::tymWrap ) ),
+			k == "li",
+				t = H List Box(
+					Spacer Box( Size( 4 + 16 * b["level"], 1 ) ),
+					Text Box( b["bullet"] || "  " ),
+					Text Box( b["markup"], <<Markup, <<Set Wrap( ::tymWrap - 30 - 16 * b["level"] ) )
+				),
+			k == "code",
+				tc = Text Box( b["text"] );
+				Try( tc << Set Font( "Consolas" ) );
+				t = ::tymBubble( tc, RGB Color( 0.94, 0.94, 0.94 ) ),
+			k == "rule",
+				t = ::tymLabel( Repeat( "─", 50 ) ),
+			t = Text Box( "" )
 		);
+		If( i > 1 & !(k == "li" & prev == "li"), box << Append( Spacer Box( Size( 1, 5 ) ) ) );
+		box << Append( t );
+		prev = k;
+	);
+	box;
+);
+
+::tymAddAgent = Function( {blks, isError},
+	::tymChat << Append(
+		H List Box(
+			V List Box(
+				::tymLabel( If( isError, "Agent (error)", "Agent" ) ),
+				::tymBubble(
+					::tymBlocks( blks ),
+					If( isError, RGB Color( 1, 0.9, 0.9 ), RGB Color( 0.97, 0.97, 0.97 ) )
+				)
+			),
+			Spacer Box( Size( 40, 1 ) )
+		)
+	);
+	::tymChat << Append( Spacer Box( Size( 1, 8 ) ) );
+);
+
+::tymAddSystem = Function( {text, mono = 0},
+	{t},
+	t = Text Box( text, <<Set Wrap( ::tymWrap + 100 ) );
+	Try( t << Set Font Size( 8 ) );
+	Try( t << Font Color( "Gray" ) );
+	If( mono, Try( t << Set Font( "Consolas" ) ) );
+	::tymChat << Append( t );
+	::tymChat << Append( Spacer Box( Size( 1, 4 ) ) );
+);
+
+::tymThink = Function( {text},
+	If( Length( text ) > 0,
+		::tymThinking << Set Text( "Thinking: " || text ),
+		::tymThinking << Set Text( "" )
 	)
+);
+
+// json: what pump_chat() or chat_json() returned ('' when there is nothing new).
+::tymRender = Function( {json},
+	{msgs, i, m, role},
+	If( Is String( json ),
+		If( Length( json ) > 0,
+			msgs = Parse JSON( json );
+			For( i = 1, i <= N Items( msgs ), i++,
+				m = msgs[i];
+				role = m["role"];
+				If(
+					role == "progress", ::tymThink( m["text"] ),
+					role == "user", ::tymAddUser( m["text"] ),
+					role == "agent" | role == "error",
+						::tymThink( "" );
+						::tymAddAgent( m["blocks"], role == "error" ),
+					::tymAddSystem( m["text"] )
+				);
+			);
+			::tymScrollDown();
+		)
+	)
+);
+
+// A line from connect(), ask(), cancel(), ...: Python sorts it into a message.
+::tymAppend = Function( {line},
+	If( Is String( line ),
+		If( Length( line ) > 0,
+			Python Send( line );
+			Python Submit( "tymChatOut = tymeline_entry.chat_json(line)" );
+			::tymRender( Python Get( tymChatOut ) );
+		)
+	)
+);
+
+::tymClear = Function( {},
+	::tymChat << Delete Box;
+	::tymChatHost << Append( ::tymChat = V List Box() );
+	::tymThink( "" );
 );
 
 ::tymConnect = Function( {},
@@ -81,7 +216,9 @@ tymSetup = tymeline_entry.setup(tymHome)
 	tymPrompt = ::tymAskBox << Get Text;
 	If( Length( Trim( tymPrompt ) ) > 0,
 		::tymAskBox << Set Text( "" );
-		::tymAppend( "You: " || tymPrompt );
+		::tymAddUser( tymPrompt );
+		::tymThink( "waiting for the agent ..." );
+		::tymScrollDown();
 		Python Send( tymPrompt );
 		Python Submit( "tymMsg = tymeline_entry.ask(tymPrompt)" );
 		::tymAppend( Python Get( tymMsg ) );
@@ -92,32 +229,33 @@ tymSetup = tymeline_entry.setup(tymHome)
 ::tymStop = Function( {},
 	Python Submit( "tymMsg = tymeline_entry.cancel()" );
 	::tymAppend( Python Get( tymMsg ) );
+	::tymThink( "" );
 );
 
 ::tymDisconnect = Function( {},
 	Python Submit( "tymMsg = tymeline_entry.disconnect()" );
 	::tymAppend( Python Get( tymMsg ) );
+	::tymThink( "" );
 );
 
 ::tymDiagnose = Function( {},
 	::tymTick();
 	Python Submit( "tymMsg = tymeline_entry.diagnose()" );
-	::tymAppend( "----- Diagnostics (copy this when reporting a problem) -----" );
-	::tymAppend( Python Get( tymMsg ) );
-	::tymAppend( "-----" );
+	::tymAddSystem( "Diagnostics (copy this when reporting a problem):\!n" || Python Get( tymMsg ), 1 );
+	::tymScrollDown();
 );
 
-// One tick: socket work, the agent's commands, new chat lines, status. The buttons call it too.
+// One tick: socket work, the agent's commands, new chat messages, status. The buttons call it too.
 ::tymTick = Function( {fromTimer = 0},
 	Try(
-		Python Submit( Eval Insert( "tymOut = tymeline_entry.pump(^fromTimer^ == 1)\!ntymState = tymeline_entry.status_text()" ) );
-		::tymAppend( Python Get( tymOut ) );
+		Python Submit( Eval Insert( "tymOut = tymeline_entry.pump_chat(^fromTimer^ == 1)\!ntymState = tymeline_entry.status_text()" ) );
+		::tymRender( Python Get( tymOut ) );
 		::tymStatus << Set Text( Python Get( tymState ) );
 	,
 		// Show an error once, not on every tick.
 		If( Char( exception_msg ) != ::tymLastError,
 			::tymLastError = Char( exception_msg );
-			::tymAppend( "Tymeline: " || ::tymLastError );
+			::tymAddSystem( "Tymeline: " || ::tymLastError );
 		)
 	);
 );
@@ -140,7 +278,8 @@ tymSetup = tymeline_entry.setup(tymHome)
 		1;
 	),
 	V List Box(
-		Text Box( "Chat with your Tymeline agent about the open data table: it can clean it up, summarize it and draw charts." ),
+		tymTitle = Text Box( "Tymeline Agent" ),
+		Text Box( "Chat about the open data table: the agent can clean it up, summarize it and draw charts." ),
 		Spacer Box( Size( 1, 6 ) ),
 		H List Box(
 			Text Box( "Token  " ),
@@ -151,20 +290,30 @@ tymSetup = tymeline_entry.setup(tymHome)
 		),
 		::tymStatus = Text Box( "Not connected" ),
 		Spacer Box( Size( 1, 6 ) ),
-		Scroll Box( Size( 660, 380 ), ::tymLog = Text Box( "", <<Set Wrap( 640 ) ) ),
+		::tymScroll = Scroll Box( Size( 660, 400 ),
+			V List Box(
+				::tymChatHost = V List Box( ::tymChat = V List Box() ),
+				::tymThinking = Text Box( "" )
+			)
+		),
 		Spacer Box( Size( 1, 6 ) ),
 		H List Box(
-			::tymAskBox = Text Edit Box( "", <<Set Width( 470 ) ),
-			Button Box( "Send", ::tymSend() ),
-			Button Box( "Stop", ::tymStop() ),
-			Button Box( "Diagnostics", ::tymDiagnose() )
+			::tymAskBox = Text Edit Box( "", <<Set Width( 440 ), <<Set N Lines( 3 ) ),
+			V List Box(
+				H List Box( Button Box( "Send", ::tymSend() ), Button Box( "Stop", ::tymStop() ) ),
+				H List Box( Button Box( "Clear", ::tymClear() ), Button Box( "Diagnostics", ::tymDiagnose() ) )
+			)
 		)
 	)
 );
+Try( tymTitle << Set Font Size( 13 ) );
+Try( tymTitle << Set Font Style( "Bold" ) );
+Try( ::tymThinking << Font Color( "Gray" ) );
+Try( ::tymThinking << Set Font Style( "Italic" ) );
 
-::tymAppend( tymSetupText );
+If( tymSetupOk, ::tymAppend( tymSetupText ), ::tymAddSystem( tymSetupText ) );
 If( tymSetupOk,
-	::tymAppend( "Open a data table, click Local test (or paste a token and click Connect), then type a message and click Send." );
+	::tymAddSystem( "Open a data table, click Local test (or paste a token and click Connect), then type a message and click Send." );
 	::tymRunning = 1;
 	::tymTimer;
 );

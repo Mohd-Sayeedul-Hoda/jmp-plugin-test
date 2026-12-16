@@ -232,6 +232,9 @@ def test_window_flow(monkeypatch, tmp_path):
         text = "\n".join(lines)
         assert "   ... Reading table" in text
         assert "Agent: Runs has 5 rows" in text
+        assert jmp_entry.pump_chat() == ""
+        assert json.loads(jmp_entry.chat_json("Tymeline: asked the agent to stop.")) == [
+            {"role": "system", "text": "asked the agent to stop."}]
         # Every JMP call ran on this (the "main") thread, through pump.
         assert fake.threads == {threading.get_ident()}
         diag = jmp_entry.diagnose()

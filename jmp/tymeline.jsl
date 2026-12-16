@@ -75,17 +75,29 @@ tymSetup = tymeline_entry.setup(tymHome)
 	b;
 );
 
+// Your message, right-aligned: the spacer before the bubble is the row's width less the
+// bubble's. The bubble's width is measured once it is drawn; until then (and on a JMP
+// that cannot measure) it is estimated from the longest line.
+::tymRowWidth = 620;
+::tymUserWrap = 400;
+::tymEstimateWidth = Function( {text},
+	{lines, i, n},
+	lines = Words( text, "\!n" );
+	n = 1;
+	For( i = 1, i <= N Items( lines ), i++, n = Max( n, Length( lines[i] ) ) );
+	Min( ::tymUserWrap, 6.3 * n ) + 20;
+);
+
 ::tymAddUser = Function( {text},
-	::tymChat << Append(
-		H List Box(
-			Spacer Box( Size( 120, 1 ) ),
-			V List Box(
-				::tymLabel( "You" ),
-				::tymBubble( Text Box( text, <<Set Wrap( ::tymWrap - 80 ) ), RGB Color( 0.86, 0.92, 1 ) )
-			)
-		)
+	{bubble, gap, w},
+	bubble = ::tymBubble( Text Box( text, <<Set Wrap( ::tymUserWrap ) ), RGB Color( 0.86, 0.92, 1 ) );
+	gap = Spacer Box( Size( Max( 0, ::tymRowWidth - ::tymEstimateWidth( text ) ), 1 ) );
+	::tymChat << Append( H List Box( gap, bubble ) );
+	::tymChat << Append( Spacer Box( Size( 1, 10 ) ) );
+	w = Try( bubble << Get Width, . );
+	If( Is Number( w ),
+		If( w > 0, Try( gap << Set Width( Max( 0, ::tymRowWidth - w ) ) ) )
 	);
-	::tymChat << Append( Spacer Box( Size( 1, 8 ) ) );
 );
 
 // The agent's reply: one box per markdown block.
@@ -130,13 +142,13 @@ tymSetup = tymeline_entry.setup(tymHome)
 				::tymLabel( If( isError, "Agent (error)", "Agent" ) ),
 				::tymBubble(
 					::tymBlocks( blks ),
-					If( isError, RGB Color( 1, 0.9, 0.9 ), RGB Color( 0.97, 0.97, 0.97 ) )
+					If( isError, RGB Color( 1, 0.9, 0.9 ), RGB Color( 0.94, 0.94, 0.95 ) )
 				)
 			),
 			Spacer Box( Size( 40, 1 ) )
 		)
 	);
-	::tymChat << Append( Spacer Box( Size( 1, 8 ) ) );
+	::tymChat << Append( Spacer Box( Size( 1, 10 ) ) );
 );
 
 ::tymAddSystem = Function( {text, mono = 0},
@@ -308,6 +320,8 @@ tymSetup = tymeline_entry.setup(tymHome)
 );
 Try( tymTitle << Set Font Size( 13 ) );
 Try( tymTitle << Set Font Style( "Bold" ) );
+Try( ::tymScroll << Set Auto Stretching( 1, 1 ) );
+Try( ::tymScroll << Set Max Size( 4000, 4000 ) );
 Try( ::tymThinking << Font Color( "Gray" ) );
 Try( ::tymThinking << Set Font Style( "Italic" ) );
 

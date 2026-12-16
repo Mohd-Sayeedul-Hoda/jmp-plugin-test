@@ -28,16 +28,14 @@ The model URL defaults to DEFAULT_LLM_BASE_URL below; change it with LLM_BASE_UR
 is sent as the Bearer token instead. MODAL_AUTH_HEADERS=1 sends Modal-Key / Modal-Secret
 headers instead, for Modal endpoints that use those.
 
-Then type in the JMP window's chat box and click Send: the model answers there and
-works on the table through get_status / extract / apply_plan, opens charts through
+Then chat at the jmp_repl> prompt: plain text goes to the model, which works on the
+table in JMP through get_status / extract / apply_plan, opens charts through
 open_report (draw_chart, distribution) and reads numbers through summarize
-(summary_stats). Plain text typed at the jmp> prompt goes to the same model. The model
-sees column information and summary statistics, not row values.
+(summary_stats). The model sees column information and summary statistics, not row
+values. Lines starting with / are commands sent straight to the add-in (/status,
+/export, ...); they work without a model too.
 
-Without credentials (or with --no-llm), a chat message from JMP just shows up here
-and you answer it yourself with `reply <text>`.
-
-Type `help` at the prompt for the command list.
+Type /help at the prompt for the command list.
 """
 
 from __future__ import annotations
@@ -76,33 +74,31 @@ DEFAULT_LLM_BASE_URL = "https://hodamohdsayeedul--ep-deepseek-v4-1-flash-server.
 DEFAULT_LLM_MODEL = "deepseek-ai/DeepSeek-V4.1-Flash"
 
 HELP = """\
-Commands (sent to the JMP add-in):
-  status                              get_status: JMP version, current table, columns
-  extract [COL ...]                   column info for the current table (all, or just these)
-  order [NAME]                        apply_plan create_order (default column _OrigOrder_)
-  fill COL [backward|forward|nearest] [by=COL1,COL2] [order=COL]
+Chat: type a message and press Enter. It goes to the model, which works in JMP
+for you (reads the current table, draws charts, computes statistics, cleans data):
+  jmp_repl> which table is open and how many rows does it have?
+  jmp_repl> draw a bar chart of mean Temperature by Lot
+  jmp_repl> fill the missing Temperature values within each Lot
+
+Commands start with / (sent straight to the JMP add-in, no model):
+  /status                             get_status: JMP version, current table, columns
+  /extract [COL ...]                  column info for the current table (all, or just these)
+  /order [NAME]                       apply_plan create_order (default column _OrigOrder_)
+  /fill COL [backward|forward|nearest] [by=COL1,COL2] [order=COL]
                                       apply_plan fill_missing
-  numeric COL [rate=1] [threshold=1] [int]
+  /numeric COL [rate=1] [threshold=1] [int]
                                       apply_plan to_numeric (int = allow_int 1)
-  apply JSON                          apply_plan with a list of ops, or a whole plan object
-                                        apply [{"op":"create_order"},{"op":"fill_missing","column":"Temperature"}]
-  export [FILE]                       export CSV; prints the first lines, or saves to FILE
-  raw COMMAND [JSON]                  send any command with any payload (to test errors), e.g.
-                                        raw summarize {"columns":["Temperature"],"group_by":["Lot"]}
-                                        raw open_report {"schema":"jmp_report_v1","report":"graph_builder","chart":"histogram","x":"Temperature"}
-  ping                                app-level ping; the add-in should answer pong
-LLM (when Modal proxy tokens or LLM_API_KEY are set):
-  any other text, or ask TEXT         send it to the model; it drives JMP with tools
-  clear                               forget the conversation
-  The JMP window's chat box goes to the model too.
-Chat by hand (no LLM, or to override it):
-  reply TEXT                          answer the latest agent_request (ok)
-  fail TEXT                           answer it with an error
-  progress TEXT                       send an agent_progress line
-Other:
-  hello                               print the add-in's hello again
-  token                               print the TYM1 key for this gateway
-  help | quit
+  /apply JSON                         apply_plan with a list of ops, or a whole plan object
+                                        /apply [{"op":"create_order"},{"op":"fill_missing","column":"Temperature"}]
+  /export [FILE]                      export CSV; prints the first lines, or saves to FILE
+  /raw COMMAND [JSON]                 send any command with any payload, e.g.
+                                        /raw summarize {"columns":["Temperature"],"group_by":["Lot"]}
+                                        /raw open_report {"schema":"jmp_report_v1","report":"graph_builder","chart":"histogram","x":"Temperature"}
+  /ping                               app-level ping; the add-in should answer pong
+  /clear                              forget the conversation with the model
+  /hello                              print the add-in's hello again
+  /token                              print the TYM1 key for this gateway
+  /help | /quit
 """
 
 
@@ -198,7 +194,7 @@ class Gateway:
             say(
                 f"Connected: cad_kind={payload.get('cad_kind')!r} jmp={payload.get('jmp_version')!r} "
                 f"plugin={payload.get('plugin_version')!r} document={payload.get('document')!r}\n"
-                "Type `status` to start, `help` for commands."
+                "Type a message to chat with the model, or /status, /help."
             )
             return
         if kind == "event" and event == "agent_request":
@@ -209,7 +205,7 @@ class Gateway:
                 rid = self.last_request_id
                 threading.Thread(target=self.agent.turn, args=(prompt, rid), daemon=True).start()
             else:
-                say(f"JMP chat says: {prompt!r}\n  (answer with `reply <text>`; request {self.last_request_id[:8]})")
+                say(f"JMP chat says: {prompt!r}\n  (no model configured, so nobody answers it)")
             return
         if kind == "event" and event == "agent_cancel":
             say(f"JMP pressed Stop (request {str(payload.get('request_id'))[:8]}).")
@@ -618,11 +614,31 @@ def plan(*ops: dict[str, Any]) -> dict[str, Any]:
     return {"schema": OPS_SCHEMA, "plan_id": f"repl-{uuid.uuid4().hex[:8]}", "ops": list(ops)}
 
 
+NO_MODEL_MESSAGE = (
+    "No model is configured, so chat is off. Set MODAL_PROXY_TOKEN_ID and MODAL_PROXY_TOKEN_SECRET "
+    "(or LLM_API_KEY) and restart this script. Commands still work: /status, /help."
+)
+
+
 def run_line(gw: Gateway, line: str, token: str) -> bool:
-    """Run one REPL line. Returns False to quit."""
-    cmd, _, rest = line.strip().partition(" ")
+    """Run one REPL line: /command goes to the add-in, anything else to the model. False = quit."""
+    text = line.strip()
+    if not text:
+        return True
+    if not text.startswith("/"):
+        if text.lower() in ("quit", "exit", "help"):  # forgiving: these work without /
+            return run_line(gw, "/" + text, token)
+        if gw.agent is None:
+            print(NO_MODEL_MESSAGE)
+        elif gw.ws is None:
+            print("No add-in connected yet. In JMP: Add-Ins > Tymeline > Connection..., paste the key printed at start.")
+        else:
+            gw.agent.turn(text)
+        return True
+    cmd, _, rest = text[1:].partition(" ")
     cmd, rest = cmd.lower(), rest.strip()
     if not cmd:
+        print("Type /help for the commands, or just type a message to chat.")
         return True
     if cmd in ("quit", "exit", "q"):
         return False
@@ -720,23 +736,10 @@ def run_line(gw: Gateway, line: str, token: str) -> bool:
         show(gw.call(command, payload))
     elif cmd == "ping":
         gw.send({"type": "ping"})
-    elif cmd in ("reply", "fail", "progress"):
-        if not gw.last_request_id:
-            print("No chat request from JMP yet. Type a message in the JMP window and click Send.")
-            return True
-        payload = {"request_id": gw.last_request_id, "message": rest}
-        if cmd == "progress":
-            gw.send({"type": "event", "event": "agent_progress", "payload": payload})
-        else:
-            payload["ok"] = cmd == "reply"
-            if cmd == "fail":
-                payload["error"] = "repl_error"
-            gw.send({"type": "event", "event": "agent_reply", "payload": payload})
-            gw.last_request_id = ""
-    elif gw.agent is not None:
-        gw.agent.turn(rest if cmd == "ask" else line.strip())
+    elif cmd == "ask":  # old habit: /ask TEXT is the same as typing TEXT
+        return run_line(gw, rest, token)
     else:
-        print(f"Unknown command {cmd!r}. Type `help`. (Set LLM_BASE_URL to chat with a model.)")
+        print(f"Unknown command /{cmd}. Type /help, or type a message without / to chat.")
     return True
 
 
@@ -800,13 +803,13 @@ def main() -> int:
             how = "Modal-Key/Modal-Secret headers" if os.environ.get("MODAL_AUTH_HEADERS") == "1" else "Authorization: Bearer <id>.<secret>"
             print(f"Model login: Modal proxy token {_mask(mid)} / {_mask(msec)} as {how}.")
     if args.no_llm:
-        print("LLM off (--no-llm): answer JMP chat with `reply <text>`.")
+        print("LLM off (--no-llm): only /commands work.")
     elif not (api_key or modal):
         print("LLM off: set MODAL_PROXY_TOKEN_ID and MODAL_PROXY_TOKEN_SECRET (or LLM_API_KEY) to chat with the model.")
     else:
         print(f"Connecting to the model at {args.base_url} (may take a minute if it is cold) ...")
         gw.agent = Agent(gw, args.base_url, api_key, args.model, modal)
-        print(f"Model: {gw.agent.model}. JMP chat and plain text here go to it.")
+        print(f"Model: {gw.agent.model}. Type a message to chat; /help for commands.")
         if args.check_llm:
             return check_llm(gw.agent)
     gw.start()
@@ -814,11 +817,11 @@ def main() -> int:
     token = make_token(url, args.secret)
     print(f"Listening on {args.host}:{args.port} (secret {args.secret!r}).")
     print(f"In JMP: Add-Ins > Tymeline > Connection..., paste this key and click Connect:\n  {token}\n")
-    print("Waiting for JMP ... (type `help` any time, `quit` to stop)")
+    print("Waiting for JMP ... (type /help any time, /quit to stop)")
 
     while True:
         try:
-            line = input("jmp> ")
+            line = input("jmp_repl> ")
         except (EOFError, KeyboardInterrupt):
             print()
             break

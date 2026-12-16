@@ -56,6 +56,10 @@ class FakeJmp(types.ModuleType):
         path = re.search(r'Save Text File\( "([^"]+)"', script).group(1).replace("\\!\\", "\\")
         if "Get Selected Columns" in script:
             text = self._meta()
+        elif "<< Get Values;\ntymL" in script:  # a numeric column read through JSL
+            col = re.search(r'Column\( tymDt, "([^"]+)" \) << Get Values', script).group(1)
+            stored = getattr(self.table.columns[col], "stored", self.table.columns[col])
+            text = "ok\n" + "\n".join("." if isinstance(v, float) and math.isnan(v) else repr(float(v)) for v in stored)
         else:
             self.writes.append(script)
             text = "err\nfake write failure" if self.fail_writes and "Try( tymDt" not in script else "ok\nok"
@@ -69,6 +73,7 @@ class FakeJmp(types.ModuleType):
         n = len(next(iter(t.columns.values())))
         lines = [f"ok\nT\t{t.name}\tC:\\data\\{t.name}.jmp\t{n}\t{len(t.columns)}"]
         for name, values in t.columns.items():
+            values = getattr(values, "stored", values)
             dtype = "Numeric" if all(isinstance(v, float) for v in values) else "Character"
             missing = sum(1 for v in values if v == "" or (isinstance(v, float) and math.isnan(v)))
             lines.append(f"C\t{name}\t{dtype}\t{t.modeling[name]}\t{missing}")
@@ -244,6 +249,36 @@ def test_window_flow(monkeypatch, tmp_path):
     finally:
         jmp_entry.disconnect()
         backend.server.shutdown()
+
+
+# ── date/time columns: JMP's Python cannot convert every value ────────────────
+
+
+class DateColumn(FakeColumn):
+    """Like JMP's Python on a date-formatted column: iterating fails on a bad value."""
+
+    def __init__(self, stored, error=True):
+        super().__init__(stored)
+        self.stored, self.error = list(stored), error
+
+    def __iter__(self):
+        if self.error:
+            raise ValueError("year 0 is out of range")
+        import datetime
+        base = datetime.datetime(1904, 1, 1)
+        return iter([base + datetime.timedelta(seconds=v) if not math.isnan(v) else v for v in self.stored])
+
+
+@pytest.mark.parametrize("error", [True, False])
+def test_date_column_values_come_from_jsl(error):
+    t = runs_table()
+    t.columns["When"] = DateColumn([0.0, 3786825600.0, NAN, 60.0, 1.5], error=error)
+    t.modeling["When"] = "Continuous"
+    fake = FakeJmp(t)
+    csv = JmpBackend(Direct(), fake).export(None, "csv").decode()
+    lines = csv.splitlines()
+    assert lines[0].endswith(",When")
+    assert [line.rsplit(",", 1)[1] for line in lines[1:]] == ["0", "3786825600", "", "60", "1.5"]
 
 
 # ── rename, delete, modeling type, sort ───────────────────────────────────────

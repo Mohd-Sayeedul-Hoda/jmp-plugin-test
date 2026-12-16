@@ -133,6 +133,16 @@ For( tymI = 1, tymI <= N Items( tymSel ), tymI++,
 tymResult = tymOut;
 """
 
+# One stored number per line; "." for missing. Char( x, 24, ... ) is avoided on
+# purpose: plain Char keeps full precision without padding.
+_NUMBERS_JSL = """
+tymDt = {table};
+tymV = Column( tymDt, {column} ) << Get Values;
+tymL = {};
+For( tymI = 1, tymI <= N Rows( tymV ), tymI++, Insert Into( tymL, Char( tymV[tymI] ) ) );
+tymResult = Concat Items( tymL, "\\!n" );
+"""
+
 
 class JmpBackend:
     """The JMP session. ``main`` decides which thread JMP calls run on."""
@@ -251,7 +261,7 @@ class JmpBackend:
         columns = []
         for c in meta["columns"]:
             if dt is not None and (wanted is None or c["name"] in wanted) and c["data_type"] in (NUMERIC, CHARACTER):
-                values = self._values(dt, c["name"], n_rows, c["data_type"])
+                values = self._values(dt, c["name"], n_rows, c["data_type"], meta["name"])
             else:
                 values = [None] * n_rows  # not needed; never written back
             columns.append(Column(c["name"], c["data_type"], c["modeling_type"], values, origin=c["name"]))
@@ -294,20 +304,47 @@ class JmpBackend:
             raise AgentError(NO_TABLE, f"make {name} the current data table in JMP and try again")
         return dt
 
-    def _values(self, dt: Any, column: str, n_rows: int, data_type: str) -> list[Any]:
+    def _values(self, dt: Any, column: str, n_rows: int, data_type: str, table: str = "") -> list[Any]:
         try:
             col = dt[column]
         except Exception as exc:  # noqa: BLE001
             raise AgentError(INTERNAL, f"could not read column {column} from JMP: {exc}") from exc
         try:
-            raw = list(col)
-        except TypeError:
-            raw = [col[i] for i in range(n_rows)]
-        if len(raw) != n_rows:
-            raw = [col[i] for i in range(n_rows)]
+            try:
+                raw = list(col)
+            except TypeError:
+                raw = [col[i] for i in range(n_rows)]
+            if len(raw) != n_rows:
+                raw = [col[i] for i in range(n_rows)]
+        except (ValueError, OverflowError) as exc:
+            # JMP's Python turns date/time-formatted numbers into datetime objects, and
+            # fails on values it cannot convert ("year 0 is out of range"). The numbers
+            # themselves are fine: read them through JSL instead.
+            if data_type != NUMERIC:
+                raise AgentError(INTERNAL, f"JMP's Python could not read column {column}: {exc}") from exc
+            return self._numbers_by_jsl(table, column, n_rows)
         if data_type == NUMERIC:
+            if any(not is_missing(v) and not isinstance(v, (int, float)) for v in raw):
+                # datetime (or another type) for a date/time column: use JMP's numbers.
+                return self._numbers_by_jsl(table, column, n_rows)
             return [None if is_missing(v) else float(v) for v in raw]
         return [None if is_missing(v) else str(v) for v in raw]
+
+    def _numbers_by_jsl(self, table: str, column: str, n_rows: int) -> list[Any]:
+        """A numeric column's stored values (dates as JMP seconds since 1904), via JSL."""
+        text = self._jsl(_NUMBERS_JSL.replace("{table}", table_ref(table or None)).replace("{column}", jsl_str(column)))
+        out: list[Any] = []
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                out.append(None if line == "." else float(line))
+            except ValueError:
+                out.append(None)
+        if len(out) != n_rows:
+            raise AgentError(INTERNAL, f"read {len(out)} values from column {column}, expected {n_rows}")
+        return out
 
     # ── writing ───────────────────────────────────────────────────────────
 

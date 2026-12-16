@@ -12,11 +12,12 @@ import base64
 import ipaddress
 import json
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from jmp_agent import secret_store
 from jmp_agent.paths import pairing_path
 
 TOKEN_PREFIX = "TYM1."
@@ -118,18 +119,29 @@ def is_trusted_gateway(url: str | None) -> bool:
 
 
 def save_pairing(token: PairingToken, path: Path | None = None) -> Path:
+    """Save the pairing; the secret goes through secret_store (DPAPI on Windows)."""
     dest = path or pairing_path()
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_text(json.dumps(asdict(token), indent=2) + "\n", encoding="utf-8")
+    body = {
+        "url": token.url,
+        "token_id": token.token_id,
+        "display": token.display,
+        "secret_protected": secret_store.protect(token.secret),
+    }
+    dest.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
     try:
-        # Owner-only on POSIX. Windows ignores this; DPAPI is a follow-up.
-        os.chmod(dest, 0o600)
+        os.chmod(dest, 0o600)  # owner-only on POSIX; on Windows DPAPI does the protecting
     except OSError:
         pass
     return dest
 
 
 def load_pairing(path: Path | None = None) -> PairingToken | None:
+    """The saved pairing, or None if there is none or its secret cannot be read back.
+
+    A file from an older version keeps the secret in plain text under "secret": it is
+    read, then saved again in the protected form.
+    """
     dest = path or pairing_path()
     try:
         data = json.loads(dest.read_text(encoding="utf-8"))
@@ -137,8 +149,26 @@ def load_pairing(path: Path | None = None) -> PairingToken | None:
         return None
     if not isinstance(data, dict):
         return None
-    tok = PairingToken(_str(data, "url"), _str(data, "token_id"), _str(data, "secret"), _str(data, "display"))
-    return tok if tok.url and tok.token_id and tok.secret else None
+    legacy = _str(data, "secret")
+    secret = secret_store.unprotect(_str(data, "secret_protected")) if "secret_protected" in data else legacy
+    tok = PairingToken(_str(data, "url"), _str(data, "token_id"), secret or "", _str(data, "display"))
+    if not (tok.url and tok.token_id and tok.secret):
+        return None
+    if legacy and "secret_protected" not in data:
+        try:
+            save_pairing(tok, dest)
+        except OSError:
+            pass
+    return tok
+
+
+def pairing_encrypted(path: Path | None = None) -> bool:
+    dest = path or pairing_path()
+    try:
+        data = json.loads(dest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and secret_store.is_encrypted(_str(data, "secret_protected"))
 
 
 def clear_pairing(path: Path | None = None) -> bool:

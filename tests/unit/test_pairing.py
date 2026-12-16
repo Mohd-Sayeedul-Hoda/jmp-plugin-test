@@ -76,3 +76,33 @@ def test_make_token_round_trips_and_local_test_is_trusted():
     assert (tok.url, tok.token_id, tok.secret, tok.display) == ("wss://hub.tymeline.app/x", "t-1", "s3cret", "me")
     local = parse_token(local_test_token())
     assert local.url == LOCAL_TEST_URL and local.secret == "dev" and is_trusted_gateway(local.url)
+
+
+def test_saved_secret_is_not_plain_json_field_and_legacy_file_is_upgraded(tmp_path, monkeypatch):
+    from jmp_agent import secret_store
+
+    path = tmp_path / "pairing.json"
+    tok = pairing.parse_token(make_token())
+    pairing.save_pairing(tok, path)
+    data = json.loads(path.read_text())
+    assert "secret" not in data and data["secret_protected"].startswith(("plain:", "dpapi:"))
+
+    # An older version's file, secret in plain text: loads, then is rewritten protected.
+    path.write_text(json.dumps({"url": tok.url, "token_id": tok.token_id, "secret": tok.secret, "display": tok.display}))
+    assert pairing.load_pairing(path) == tok
+    assert "secret" not in json.loads(path.read_text())
+
+    # Windows: the secret goes through DPAPI; a blob that will not decrypt means no pairing.
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(secret_store, "_dpapi_protect", lambda b: b[::-1])
+    monkeypatch.setattr(secret_store, "_dpapi_unprotect", lambda b: b[::-1])
+    pairing.save_pairing(tok, path)
+    assert pairing.pairing_encrypted(path)
+    assert tok.secret not in path.read_text()
+    assert pairing.load_pairing(path) == tok
+
+    def fail(_):
+        raise OSError("other user")
+
+    monkeypatch.setattr(secret_store, "_dpapi_unprotect", fail)
+    assert pairing.load_pairing(path) is None

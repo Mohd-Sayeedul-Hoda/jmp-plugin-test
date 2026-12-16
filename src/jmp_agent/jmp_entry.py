@@ -9,6 +9,8 @@ thread, and hands new chat lines to the window.
     setup(home)        once per window; home is the add-in folder
     local_token()      a TYM1 token for the local test backend (127.0.0.1:9800, secret dev)
     connect(token)     pair with token (or the saved pairing when token is empty) and connect
+    auto_connect()     connect with the saved pairing, if there is one (the window calls it on open)
+    forget()           disconnect and delete the saved pairing
     ask(prompt)        send a chat message to the agent
     cancel()           stop the agent's current turn
     pump()             run queued JMP work; returns new chat lines ('' if none)
@@ -79,7 +81,11 @@ def setup(home: str = "") -> str:
         except RuntimeError as exc:
             return f"Tymeline: {exc}"
     saved = pairing.load_pairing()
-    hint = f"Saved pairing: {saved.url}" if saved else "Not paired yet. Click Local test, or paste a token from Tymeline."
+    if saved:
+        how = "encrypted for your Windows user" if pairing.pairing_encrypted() else "readable only by you"
+        hint = f"Saved pairing: {saved.url} ({how})."
+    else:
+        hint = "Not paired yet. Click Local test, or paste a token from Tymeline."
     return f"Tymeline for JMP {PLUGIN_VERSION}. {hint}"
 
 
@@ -129,6 +135,19 @@ def connect(token_text: str = "") -> str:
         client.poll()
         time.sleep(0.02)
     return f"Tymeline: connecting to {tok.url} ..."
+
+
+def auto_connect() -> str:
+    """On window open: connect with the saved pairing ('' when nothing is saved)."""
+    if _S.client is not None or pairing.load_pairing() is None:
+        return ""
+    return connect("")
+
+
+def forget() -> str:
+    disconnect()
+    removed = pairing.clear_pairing()
+    return "Tymeline: saved token removed. Paste a token and Connect to pair again." if removed else "Tymeline: no saved token."
 
 
 def ask(prompt: str) -> str:

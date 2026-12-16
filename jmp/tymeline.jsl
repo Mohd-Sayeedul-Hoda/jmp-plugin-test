@@ -250,6 +250,14 @@ tymSetup = tymeline_entry.setup(tymHome)
 	::tymThink( "" );
 );
 
+::tymForget = Function( {},
+	Python Submit( "tymMsg = tymeline_entry.forget()" );
+	::tymAppend( Python Get( tymMsg ) );
+	::tymTokenBox << Set Text( "" );
+	::tymThink( "" );
+	::tymTick();
+);
+
 ::tymDiagnose = Function( {},
 	::tymTick();
 	Python Submit( "tymMsg = tymeline_entry.diagnose()" );
@@ -298,7 +306,8 @@ tymSetup = tymeline_entry.setup(tymHome)
 			::tymTokenBox = Text Edit Box( "", <<Set Width( 330 ), <<Password Style( 1 ) ),
 			Button Box( "Connect", ::tymConnect() ),
 			Button Box( "Local test", ::tymLocalTest() ),
-			Button Box( "Disconnect", ::tymDisconnect() )
+			Button Box( "Disconnect", ::tymDisconnect() ),
+			Button Box( "Forget", ::tymForget() )
 		),
 		::tymStatus = Text Box( "Not connected" ),
 		Spacer Box( Size( 1, 6 ) ),
@@ -327,7 +336,13 @@ Try( ::tymThinking << Set Font Style( "Italic" ) );
 
 If( tymSetupOk, ::tymAppend( tymSetupText ), ::tymAddSystem( tymSetupText ) );
 If( tymSetupOk,
-	::tymAddSystem( "Open a data table, click Local test (or paste a token and click Connect), then type a message and click Send." );
 	::tymRunning = 1;
 	::tymTimer;
+	// A saved token connects by itself; otherwise say how to pair.
+	Python Submit( "tymMsg = tymeline_entry.auto_connect()" );
+	tymAuto = Python Get( tymMsg );
+	If( Length( tymAuto ) > 0,
+		::tymAppend( tymAuto ),
+		::tymAddSystem( "Open a data table, click Local test (or paste a token and click Connect), then type a message and click Send. The token is saved, so next time the window connects by itself." )
+	);
 );

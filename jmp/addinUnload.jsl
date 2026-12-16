@@ -1,0 +1,15 @@
+// Tymeline for JMP: runs when the add-in is disabled or unloaded, or JMP exits.
+//
+// Stops the timer and the connection once. The saved pairing stays, so the next
+// load reconnects by itself. Forget (in the Connection window) removes it.
+
+Names Default To Here( 1 );
+
+::tymAlive = 0;
+Try( ::tymGen = ::tymGen + 1 );  // any timer callback still queued stops itself
+If( Try( ::tymBooted == 1, 0 ),
+	Try( Python Submit( "tymeline_entry.shutdown()" ) )
+);
+::tymBooted = 0;
+Try( If( ::tymWinShown == 1, ::tymConnWin << Close Window ) );
+::tymWinShown = 0;

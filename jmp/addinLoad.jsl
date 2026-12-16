@@ -1,0 +1,290 @@
+// Tymeline for JMP: runs every time the add-in loads (JMP start, install, re-enable).
+//
+// The connection to Tymeline belongs to the add-in, not to a window: this script
+// starts one timer that keeps it alive for as long as JMP runs. The Connection
+// window (connection.jsl, Add-Ins > Tymeline > Connection...) only shows it.
+//
+// The work happens in Python (python/jmp_agent, see jmp_entry.py). The timer runs
+// on JMP's main thread and calls tymeline_entry.tick() four times a second: that
+// sends and receives what is ready on the socket and runs the hub's commands here.
+//
+// Loading twice in one JMP session (reinstall, Load after Unload) does not start a
+// second client or timer: each load has a generation number, and timer callbacks
+// from an older load stop themselves.
+
+Names Default To Here( 1 );
+
+::tymGen = If( Try( Is Number( ::tymGen ), 0 ), ::tymGen + 1, 1 );
+::tymAlive = 1;
+::tymInTick = 0;
+::tymBooted = 0;
+::tymBootTries = 0;
+::tymLastError = "";
+::tymState = "starting";
+::tymStatusText = "Starting ...";
+::tymSaved = 0;
+If( !Try( Is String( ::tymLastNotice ), 0 ), ::tymLastNotice = "" );
+// The "no pairing yet" window opens once per JMP session, not on every load or tick.
+If( !Try( Is Number( ::tymPromptedPairing ), 0 ), ::tymPromptedPairing = 0 );
+If( !Try( Is Number( ::tymWinShown ), 0 ), ::tymWinShown = 0 );
+
+// Where python/jmp_agent lives: the installed add-in, else this script's folder.
+::tymHome = "";
+Try( ::tymHome = Convert File Path( "$ADDIN_HOME(com.tymeline.jmp)", Absolute, Windows ) );
+If( ::tymHome == "" | !Directory Exists( ::tymHome ),
+	::tymHome = Convert File Path( Get Default Directory(), Absolute, Windows )
+);
+
+// ── Messages for the window ──────────────────────────────────────────────────
+
+::tymNote = Function( {text},
+	If( Is String( text ),
+		If( Length( text ) > 0,
+			::tymLastNotice = text;
+			If( ::tymWinOpen(), Try( ::tymMsgBox << Set Text( text ) ) );
+		)
+	)
+);
+
+// ── Python start-up ──────────────────────────────────────────────────────────
+// Puts python/ on sys.path and imports jmp_agent once. If the installed files are
+// newer than the modules JMP already holds (an update), the old client is stopped
+// and the old modules dropped first. Otherwise the running client is kept.
+
+::tymBoot = Function( {},
+	{tymHome, tymSetup, tymStart, ok},
+	tymHome = ::tymHome;
+	ok = 1;
+	tymStart = "error";
+	tymSetup = "";
+	Try(
+		Python Send( tymHome );
+		Python Submit( "\[
+import sys, os
+_tym_py = os.path.join(tymHome, 'python')
+if os.path.isdir(_tym_py) and _tym_py not in sys.path:
+    sys.path.insert(0, _tym_py)
+
+def _tym_stamp(folder):
+    pkg = os.path.join(folder, 'jmp_agent')
+    try:
+        return (folder, max(os.path.getmtime(os.path.join(pkg, n)) for n in os.listdir(pkg) if n.endswith('.py')))
+    except (OSError, ValueError):
+        return (folder, 0)
+
+_tym_new = _tym_stamp(_tym_py)
+_tym_old = sys.modules.get('jmp_agent.jmp_entry')
+if _tym_old is not None and getattr(_tym_old, 'SOURCE_STAMP', None) != _tym_new:
+    for _tym_fn in ('shutdown', 'disconnect'):
+        try:
+            getattr(_tym_old, _tym_fn)()
+            break
+        except Exception:
+            pass
+    for _tym_m in [m for m in sys.modules if m == 'jmp_agent' or m.startswith('jmp_agent.')]:
+        del sys.modules[_tym_m]
+import jmp_agent.jmp_entry as tymeline_entry
+tymeline_entry.SOURCE_STAMP = _tym_new
+tymSetup = tymeline_entry.setup(tymHome)
+tymStart = 'error' if tymSetup.startswith('Tymeline: ') else tymeline_entry.start()
+]\" );
+		tymSetup = Python Get( tymSetup );
+		tymStart = Python Get( tymStart );
+	,
+		ok = 0;
+		::tymStatusText = "Not started";
+		::tymNote(
+			"Tymeline could not start its Python part: " || Char( exception_msg ) ||
+			"\!nFolder: " || ::tymHome
+		);
+	);
+	If( ok,
+		::tymBooted = 1;
+		If( tymStart == "error", ::tymNote( tymSetup ) );
+		If( tymStart == "pairing_required" & ::tymPromptedPairing == 0,
+			::tymPromptedPairing = 1;
+			::tymOpenConnection();
+		);
+	);
+	ok;
+);
+
+// ── The timer ────────────────────────────────────────────────────────────────
+
+// One step: socket work, the hub's commands, a new pairing saved, the window updated.
+::tymTick = Function( {},
+	{t},
+	If( ::tymInTick == 1, Return( 0 ) );
+	::tymInTick = 1;
+	Try(
+		Python Submit( "tymTickOut = tymeline_entry.tick()" );
+		t = Parse JSON( Python Get( tymTickOut ) );
+		::tymApply( t );
+		::tymLastError = "";
+	,
+		// Show an error once, not on every tick, and keep ticking.
+		If( Char( exception_msg ) != ::tymLastError,
+			::tymLastError = Char( exception_msg );
+			::tymNote( "Tymeline: " || ::tymLastError );
+		)
+	);
+	::tymInTick = 0;
+	1;
+);
+
+::tymApply = Function( {t},
+	{notes, i},
+	notes = t["notices"];
+	For( i = 1, i <= N Items( notes ), i++, ::tymNote( notes[i] ) );
+	::tymState = t["state"];
+	::tymStatusText = t["status"];
+	::tymSaved = t["saved"];
+	// The hub refused the pairing: ask once for a new token.
+	If( t["prompt"] == 1, ::tymOpenConnection() );
+	If( ::tymWinOpen(),
+		If( t["accepted"] == 1,
+			// A new token works and is saved: the prompt has done its job.
+			::tymCloseConnection(),
+			::tymRefresh()
+		)
+	);
+);
+
+// Schedule() is given an expression with this load's generation in it.
+::tymSchedule = Function( {gen, secs},
+	Eval( Substitute( Expr( Schedule( _secs_, ::tymTimerFire( _gen_ ) ) ), Expr( _gen_ ), gen, Expr( _secs_ ), secs ) )
+);
+
+::tymTimerFire = Function( {gen},
+	If( gen == ::tymGen & ::tymAlive == 1,
+		If( ::tymBooted == 1,
+			::tymTick();
+			::tymSchedule( gen, 0.25 );
+		,
+			// Not started yet (Python not ready): try again a few times, then stop.
+			::tymBootTries++;
+			If( ::tymBoot(),
+				::tymSchedule( gen, 0.25 ),
+				If( ::tymBootTries < 6, ::tymSchedule( gen, 5 ) )
+			);
+		)
+	)
+);
+
+// ── Connection window ────────────────────────────────────────────────────────
+// Closing it only forgets the window; the connection keeps running.
+
+::tymWinOpen = Function( {},
+	If( ::tymWinShown == 1, Try( Is String( ::tymConnWin << Get Window Title ), 0 ), 0 )
+);
+
+::tymCloseConnection = Function( {},
+	If( ::tymWinOpen(), Try( ::tymConnWin << Close Window ) );
+	::tymWinShown = 0;
+);
+
+::tymShow = Function( {box, show},
+	Try( box << Visibility( If( show, "Visible", "Collapse" ) ) )
+);
+
+::tymRefresh = Function( {},
+	{st},
+	If( ::tymWinOpen(),
+		st = ::tymState;
+		Try( ::tymStatusBox << Set Text( ::tymStatusText ) );
+		Try( ::tymMsgBox << Set Text( ::tymLastNotice ) );
+		// Token entry until connected; Disconnect/Reconnect/Forget once there is a pairing.
+		::tymShow( ::tymPairPanel, st == "pairing_required" | st == "disconnected" | st == "starting" );
+		::tymShow( ::tymLinkPanel, st != "pairing_required" | ::tymSaved == 1 );
+	)
+);
+
+::tymConnect = Function( {},
+	{tymToken},
+	tymToken = ::tymTokenBox << Get Text;
+	::tymTokenBox << Set Text( "" );
+	If( Length( Trim( tymToken ) ) == 0,
+		::tymNote( "Paste the pairing token from Tymeline first." ),
+		Try(
+			Python Send( tymToken );
+			Python Submit( "tymMsg = tymeline_entry.connect(tymToken)\!ndel tymToken" );
+			::tymNote( Python Get( tymMsg ) );
+		,
+			::tymNote( "Tymeline: " || Char( exception_msg ) )
+		);
+		tymToken = "";
+		::tymTick();
+	);
+	::tymRefresh();
+);
+
+// action: disconnect, reconnect or forget (functions in jmp_entry).
+::tymDo = Function( {action},
+	Try(
+		Python Submit( Eval Insert( "tymMsg = tymeline_entry.^action^()" ) );
+		::tymNote( Python Get( tymMsg ) );
+	,
+		::tymNote( "Tymeline: " || Char( exception_msg ) )
+	);
+	::tymTick();
+	::tymRefresh();
+);
+
+::tymDiag = Function( {},
+	Try(
+		Python Submit( "tymMsg = tymeline_entry.diagnostics()" );
+		::tymDiagBox << Set Text( Python Get( tymMsg ) );
+	,
+		::tymDiagBox << Set Text( "Diagnostics failed: " || Char( exception_msg ) || "\!nAdd-in folder: " || ::tymHome )
+	);
+);
+
+::tymOpenConnection = Function( {},
+	{title},
+	If( ::tymWinOpen(),
+		::tymConnWin << Bring Window To Front,
+		::tymConnWin = New Window( "Tymeline Connection",
+			<<On Close( ::tymWinShown = 0; 1 ),
+			V List Box(
+				title = Text Box( "Connect JMP to Tymeline" ),
+				Spacer Box( Size( 1, 4 ) ),
+				::tymStatusBox = Text Box( ::tymStatusText, <<Set Wrap( 440 ) ),
+				Spacer Box( Size( 1, 8 ) ),
+				::tymPairPanel = V List Box(
+					Text Box(
+						"In Tymeline, open Marketplace > JMP Desktop and copy the JMP pairing token. Paste it here and click Connect. You only do this once on this computer.",
+						<<Set Wrap( 440 )
+					),
+					Spacer Box( Size( 1, 4 ) ),
+					H List Box(
+						::tymTokenBox = Text Edit Box( "", <<Set Width( 300 ), <<Password Style( 1 ) ),
+						Button Box( "Connect", ::tymConnect() ),
+						Button Box( "Cancel", ::tymCloseConnection() )
+					),
+					Spacer Box( Size( 1, 6 ) )
+				),
+				::tymLinkPanel = H List Box(
+					Button Box( "Disconnect", ::tymDo( "disconnect" ) ),
+					Button Box( "Reconnect", ::tymDo( "reconnect" ) ),
+					Button Box( "Forget", ::tymDo( "forget" ) ),
+					Button Box( "Diagnostics", ::tymDiag() ),
+					Button Box( "Close", ::tymCloseConnection() )
+				),
+				Spacer Box( Size( 1, 6 ) ),
+				::tymMsgBox = Text Box( ::tymLastNotice, <<Set Wrap( 440 ) ),
+				::tymDiagBox = Text Box( "" )
+			)
+		);
+		::tymWinShown = 1;
+		Try( title << Set Font Size( 13 ) );
+		Try( title << Set Font Style( "Bold" ) );
+		Try( ::tymMsgBox << Font Color( "Gray" ) );
+		Try( ::tymDiagBox << Set Font( "Consolas" ) );
+		::tymRefresh();
+	)
+);
+
+// ── Start ────────────────────────────────────────────────────────────────────
+// Nothing blocks here: the first tick, one second from now, starts Python and
+// connects with the saved pairing, or opens the window if there is none.
+::tymSchedule( ::tymGen, 1 );

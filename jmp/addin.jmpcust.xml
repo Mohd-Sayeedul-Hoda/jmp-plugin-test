@@ -9,9 +9,9 @@
           <jm:name>COM.TYMELINE.JMP</jm:name>
           <jm:caption>Tymeline</jm:caption>
           <jm:command>
-            <jm:name>COM.TYMELINE.JMP.OPEN</jm:name>
-            <jm:caption>Open Tymeline Agent</jm:caption>
-            <jm:action type="path">$ADDIN_HOME(com.tymeline.jmp)\tymeline.jsl</jm:action>
+            <jm:name>COM.TYMELINE.JMP.CONNECTION</jm:name>
+            <jm:caption>Connection…</jm:caption>
+            <jm:action type="path">$ADDIN_HOME(com.tymeline.jmp)\connection.jsl</jm:action>
             <jm:icon type="None"></jm:icon>
           </jm:command>
         </jm:menu>

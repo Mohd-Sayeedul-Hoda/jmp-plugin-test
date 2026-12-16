@@ -2,7 +2,7 @@
 
 JMP has no HTML view in a plain window, but a Text Box draws a small markup
 (<b>, <i>, <font face/color>). This module turns a reply into a list of blocks, each
-one Text Box in the window (tymeline.jsl, ::tymRender):
+one Text Box in a chat window (development; the shipping add-in has no chat window):
 
     {"kind": "h",    "level": 1-3, "markup": "..."}       heading
     {"kind": "p",    "markup": "..."}                      paragraph (lines joined)

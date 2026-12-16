@@ -219,9 +219,9 @@ def test_window_flow(monkeypatch, tmp_path):
 
         lines = []
         deadline = time.time() + 10
-        while jmp_entry.status_text().startswith("Connected") is False and time.time() < deadline:
+        while jmp_entry.status_text().startswith("Online") is False and time.time() < deadline:
             lines.append(jmp_entry.pump())
-        assert jmp_entry.status_text().startswith("Connected")
+        assert jmp_entry.status_text().startswith("Online")
         hello = backend.hello["payload"]
         assert hello["cad_kind"] == "jmp" and hello["jmp_version"] == "19.0-fake" and hello["document"] == "Runs.jmp"
 

@@ -96,7 +96,7 @@ def test_hello_ping_and_commands(hub):
         p = hello["payload"]
         assert p["protocol_version"] == "agent_ws_v1"
         assert p["cad_kind"] == "jmp" and p["device_id"] == "dev-1"
-        assert p["document"] == "Runs.jmp" and p["supported_schemas"] == ["jmp_ops_v1"]
+        assert p["document"] == "Runs.jmp" and p["supported_schemas"] == ["jmp_ops_v1", "jmp_report_v1"]
         ws = hub.conns.get(timeout=5)
         wait(lambda: c.state == CONNECTED, "connected")
 

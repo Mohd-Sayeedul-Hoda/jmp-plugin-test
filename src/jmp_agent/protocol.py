@@ -10,6 +10,9 @@ from typing import Any
 
 PROTOCOL_VERSION = "agent_ws_v1"
 OPS_SCHEMA = "jmp_ops_v1"
+REPORT_SCHEMA = "jmp_report_v1"  # same value as reports.REPORT_SCHEMA
+# What hello advertises: open_report needs jmp_report_v1, apply_plan jmp_ops_v1.
+SUPPORTED_SCHEMAS = (OPS_SCHEMA, REPORT_SCHEMA)
 CAD_KIND = "jmp"
 TOKEN_ID_HEADER = "X-Tymeline-Token-Id"
 

@@ -12,10 +12,9 @@ so 127.0.0.1 is the simple path (no port forwarding):
     pip install websockets
     python scripts/ws_repl.py              # listens on 127.0.0.1:9800, secret "dev"
 
-In JMP: open a data table, then Add-Ins > Tymeline > Open Tymeline Agent > Local test.
-"Local test" points at ws://127.0.0.1:9800/... with secret "dev", which is this
-script's default. For another port or secret, paste the TYM1 key this script
-prints and click Connect.
+In JMP: Add-Ins > Tymeline > Connection..., paste the TYM1 key this script prints
+and click Connect. The add-in keeps the connection after the window closes and
+reconnects when JMP starts (Forget in the same window removes the saved key).
 
 Chat with an LLM (any OpenAI-compatible /v1 endpoint, e.g. a Modal vLLM server):
 
@@ -642,7 +641,7 @@ def run_line(gw: Gateway, line: str, token: str) -> bool:
         print("Conversation cleared.")
         return True
     if gw.ws is None:
-        print("No add-in connected yet. In JMP: Add-Ins > Tymeline > Open Tymeline Agent > Local test.")
+        print("No add-in connected yet. In JMP: Add-Ins > Tymeline > Connection..., paste the key printed at start.")
         return True
 
     words = shlex.split(rest, posix=True) if cmd in ("status", "extract", "order", "fill", "numeric", "export") else []
@@ -814,9 +813,7 @@ def main() -> int:
     url = f"ws://127.0.0.1:{args.port}{CONNECT_PATH}"
     token = make_token(url, args.secret)
     print(f"Listening on {args.host}:{args.port} (secret {args.secret!r}).")
-    if args.port == DEFAULT_PORT and args.secret == DEFAULT_SECRET:
-        print("In JMP: Add-Ins > Tymeline > Open Tymeline Agent > Local test.")
-    print(f"Or paste this key in the window and click Connect:\n  {token}\n")
+    print(f"In JMP: Add-Ins > Tymeline > Connection..., paste this key and click Connect:\n  {token}\n")
     print("Waiting for JMP ... (type `help` any time, `quit` to stop)")
 
     while True:

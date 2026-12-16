@@ -1,0 +1,21 @@
+// Add-Ins > Tymeline > Connection...: show the connection to Tymeline.
+//
+// The connection itself is started by addinLoad.jsl when JMP starts and keeps
+// running when this window is closed. Opening it again brings the open one to the
+// front. If the add-in's start-up script has not run (this file opened by hand
+// from a checkout), it is run first.
+
+Names Default To Here( 1 );
+
+If( !Try( ::tymAlive == 1, 0 ),
+	Try(
+		Include( Convert File Path( "$ADDIN_HOME(com.tymeline.jmp)/addinLoad.jsl" ) ),
+		Include( "addinLoad.jsl" )
+	)
+);
+// Start-up gave up (Python was not ready): opening the window tries again.
+If( Try( ::tymBooted == 0 & ::tymBootTries >= 6, 0 ),
+	::tymBootTries = 0;
+	::tymSchedule( ::tymGen, 0.1 );
+);
+::tymOpenConnection();

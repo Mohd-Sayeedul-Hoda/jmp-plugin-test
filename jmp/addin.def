@@ -1,5 +1,6 @@
 id=com.tymeline.jmp
 name=Tymeline
 supportJmpSE=0
-addinVersion=0.3
+addinVersion=0.4
 minJmpVersion=18
+autoLoad=1

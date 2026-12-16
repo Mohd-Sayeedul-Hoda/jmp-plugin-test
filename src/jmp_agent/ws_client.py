@@ -40,11 +40,11 @@ from jmp_agent.protocol import (
     INTERNAL,
     MAX_INBOUND_MESSAGE_BYTES,
     NOT_SUPPORTED,
-    OPS_SCHEMA,
     PING,
     PONG,
     PROTOCOL_VERSION,
     RESPONSE,
+    SUPPORTED_SCHEMAS,
     TOKEN_ID_HEADER,
     AgentError,
 )
@@ -94,6 +94,11 @@ class WsClient:
     def state(self) -> str:
         with self._lock:
             return self._state
+
+    @property
+    def failed(self) -> int:
+        """Failed attempts since the last successful handshake (0 while healthy)."""
+        return self._failed
 
     def is_connected(self) -> bool:
         return self.state == CONNECTED
@@ -209,7 +214,7 @@ class WsClient:
             "cad_kind": CAD_KIND,
             "plugin_version": PLUGIN_VERSION,
             "document": self._document(),
-            "supported_schemas": [OPS_SCHEMA],
+            "supported_schemas": list(SUPPORTED_SCHEMAS),
             "confirmation_required": False,
         }
         if self._host_version is not None:
